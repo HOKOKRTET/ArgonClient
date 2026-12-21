@@ -2887,6 +2887,13 @@ if(CLIENT)
     component.h
     components/argon.cpp
     components/argon.h
+    components/argon_ai.cpp
+    components/argon_ai.h
+    components/argon_ai_bridge.cpp
+    components/argon_ai_bridge.h
+    components/argon_avoid_freeze.cpp
+    components/argon_avoid_freeze.h
+    components/argon_hook_avoid.h
     components/argon_tas.cpp
     components/argon_tas.h
     components/background.cpp
@@ -3998,6 +4005,7 @@ if((GTEST_FOUND OR DOWNLOAD_GTEST) AND SERVER)
   set_src(TESTS GLOB src/test
     # tidy-alphabetical-start
     aio_test.cpp
+    argon_avoid_freeze_test.cpp
     bezier_test.cpp
     blocklist_driver_test.cpp
     bytes_be_test.cpp
@@ -4062,6 +4070,9 @@ if((GTEST_FOUND OR DOWNLOAD_GTEST) AND SERVER)
     src/engine/client/serverbrowser_ping_cache.cpp
     src/engine/client/serverbrowser_ping_cache.h
     src/engine/client/sqlite.cpp
+    src/game/client/components/argon_avoid_freeze.cpp
+    src/game/client/components/argon_avoid_freeze.h
+    src/game/client/components/argon_hook_avoid.h
     src/game/client/components/censor.cpp
     src/game/client/components/censor.h
     # tidy-alphabetical-end

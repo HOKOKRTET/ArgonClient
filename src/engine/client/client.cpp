@@ -2470,6 +2470,8 @@ void CClient::ProcessServerPacket(CNetChunk *pPacket, int Conn, bool Dummy)
 
 					// ack snapshot
 					m_aAckGameTick[Conn] = GameTick;
+					if(m_aReceivedSnapshots[Conn] >= 2)
+						GameClient()->OnServerSnapshot(Conn, GameTick, AltSnapBuffer.AsSnapshot());
 				}
 			}
 		}

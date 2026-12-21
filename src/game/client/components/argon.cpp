@@ -1,23 +1,32 @@
 #include "argon.h"
 
+#include "argon_avoid_freeze.h"
+#include "argon_hook_avoid.h"
+
+#include <base/fs.h>
+#include <base/io.h>
 #include <base/math.h>
 #include <base/process.h>
-#include <base/time.h>
-#include <engine/graphics.h>
-#include <engine/storage.h>
-#include <engine/shared/config.h>
-#include <game/client/gameclient.h>
-#include <game/client/animstate.h>
-#include <game/collision.h>
 #include <base/str.h>
+#include <base/time.h>
+
+#include <engine/graphics.h>
+#include <engine/shared/config.h>
+#include <engine/shared/snapshot.h>
+#include <engine/storage.h>
+
+#include <game/client/animstate.h>
 #include <game/client/components/chat.h>
 #include <game/client/components/tclient/warlist.h>
+#include <game/client/gameclient.h>
+#include <game/client/prediction/entities/projectile.h>
+#include <game/collision.h>
 #include <game/mapitems.h>
 #include <game/tuning.h>
-#include <game/client/prediction/entities/projectile.h>
 
 #include <algorithm>
 #include <cmath>
+
 
 static inline vec2 ClosestPointOnSegment(vec2 SegmentStart, vec2 SegmentEnd, vec2 Point)
 {
@@ -53,6 +62,11 @@ CArgon::CArgon()
 		m_aAutoAledCooldown[i] = 0;
 		m_aAutoAledNeedRelease[i] = false;
 		m_aAvoidFreezeKeyHeld[i] = false;
+		m_aRespawnTransit[i] = false;
+		m_aAvoidWasAlive[i] = false;
+		m_aAvoidLastPos[i] = vec2(0.0f, 0.0f);
+		m_aAvoidSpawnPos[i] = vec2(0.0f, 0.0f);
+		m_aAvoidSpawnTick[i] = 0;
 		m_aAimbotKeyHeld[i] = false;
 		m_aAutoUnfreezeKeyHeld[i] = false;
 		m_aSelfUnfreezeKeyHeld[i] = false;
@@ -125,6 +139,8 @@ void CArgon::OnInit()
 {
 	m_FrostVignetteTexture = Graphics()->LoadTexture("BestClient/frost_vignette.png", IStorage::TYPE_ALL);
 	m_CyberHudTexture = Graphics()->LoadTexture("BestClient/cyber_hud.png", IStorage::TYPE_ALL);
+	for(int d = 0; d < NUM_DUMMIES; ++d)
+		m_aAiPlanner[d].InitModel();
 }
 
 void CArgon::OnReset()
@@ -149,6 +165,11 @@ void CArgon::OnReset()
 		m_aAutoAledCooldown[i] = 0;
 		m_aAutoAledNeedRelease[i] = false;
 		m_aAvoidFreezeKeyHeld[i] = false;
+		m_aRespawnTransit[i] = false;
+		m_aAvoidWasAlive[i] = false;
+		m_aAvoidLastPos[i] = vec2(0.0f, 0.0f);
+		m_aAvoidSpawnPos[i] = vec2(0.0f, 0.0f);
+		m_aAvoidSpawnTick[i] = 0;
 		m_aAimbotKeyHeld[i] = false;
 		m_aAutoUnfreezeKeyHeld[i] = false;
 		m_aSelfUnfreezeKeyHeld[i] = false;
@@ -203,11 +224,45 @@ void CArgon::OnReset()
 		m_aPrevJumped[i] = 0;
 	m_FanValid = false;
 	m_FanKey = -1;
+	m_PendingAutoVote = false;
+	m_AutoVoteTriggerTime = 0;
+	m_AutoVoteVal = 0;
+	m_LastHookClosestTime = 0;
+	for(int d = 0; d < NUM_DUMMIES; ++d)
+	{
+		m_aAiPlanner[d].Reset();
+		mem_zero(&m_aPrevAiInput[d], sizeof(m_aPrevAiInput[d]));
+		m_aLastAiTick[d] = -1;
+		mem_zero(&m_aLastAiOut[d], sizeof(m_aLastAiOut[d]));
+		m_aLastAiActive[d] = false;
+		m_aAiFrozenTicks[d] = 0;
+		m_aAiLastKillTime[d] = 0;
+		m_aAiPendingSlashKill[d] = false;
+		m_aAiKillSentTime[d] = 0;
+		m_aBridgeFireRevision[d] = 0;
+		m_aAiClientId[d] = -1;
+		m_aAiSentHistory[d].clear();
+		m_aLastBridgeFire[d] = 0;
+		m_aBlockAssistCache[d] = SBlockAssistTickCache{};
+		m_aBlockAssistCooldown[d] = 0;
+		m_aBlockAssistNeedRelease[d] = false;
+		m_aBlockAssistRestoreWeapon[d] = -1;
+		m_aBlockAssistRestoreTimer[d] = 0;
+	}
+	m_AssistHasLethal = false;
+	m_AssistGuaranteed = false;
+	m_vAssistArc.clear();
+	m_AssistDangerCid = -1;
+	for(auto &State : m_aBridge)
+		State = {};
 	m_Tas.OnReset();
 }
 
 void CArgon::OnMapLoad()
 {
+	m_AiNodeBridge.Shutdown();
+	for(auto &State : m_aBridge)
+		State = {};
 	if(Client()->State() == IClient::STATE_ONLINE || Client()->State() == IClient::STATE_DEMOPLAYBACK)
 	{
 		const char *pMap = Client()->ServerInfo().m_aMap;
@@ -236,6 +291,9 @@ void CArgon::OnMapLoad()
 		m_BlockCelebrating[d] = false;
 		m_BlockFriendAssistCooldown[d] = 0;
 		m_BlockFriendAssistTicks[d] = 0;
+		m_aRespawnTransit[d] = false;
+		m_aAvoidWasAlive[d] = false;
+		m_aAiPlanner[d].OnMapLoad(CollisionIsValid() ? Collision() : nullptr, m_aCurrentMap);
 	}
 }
 
@@ -243,6 +301,595 @@ void CArgon::OnNewSnapshot()
 {
 	UpdateBlockLearning();
 	m_Tas.OnNewSnapshot();
+}
+
+void CArgon::OnServerEvent(int Conn, int Msg, const void *pRawMsg)
+{
+	if(!m_AiNodeBridge.IsConnected() || Conn < 0 || Conn >= NUM_DUMMIES)
+		return;
+	auto &State = m_aBridge[Conn];
+	if(State.m_Tick < 0)
+		return;
+	if(Msg == NETMSGTYPE_SV_KILLMSG && State.m_vKills.size() < MAX_CLIENTS)
+		State.m_vKills.push_back(*static_cast<const CNetMsg_Sv_KillMsg *>(pRawMsg));
+	if(Msg == NETMSGTYPE_SV_PREINPUT && State.m_vPreInputs.size() < MAX_CLIENTS * 24)
+		State.m_vPreInputs.push_back(*static_cast<const CNetMsg_Sv_PreInput *>(pRawMsg));
+}
+
+void CArgon::OnServerSnapshot(int Conn, int SnapTick, const CSnapshot *pSnap)
+{
+	if(Conn < 0 || Conn >= NUM_DUMMIES || Client()->State() != IClient::STATE_ONLINE)
+		return;
+	const int Slot = Conn ^ g_Config.m_ClDummy;
+	const bool MainBotOn = g_Config.m_ClArgonBlockBot || m_MainBlockKeyHeld;
+	const bool DummyBotOn = Client()->DummyConnected() && (g_Config.m_ClArgonDummyBlocker || g_Config.m_ClArgonBodyguard || m_DummyBlockKeyHeld);
+	const bool ThirdBotOn = g_Config.m_ClArgonAiThirdBot != 0;
+	for(int i = 0; i < NUM_DUMMIES; ++i)
+	{
+		// Bind the worker to the physical connection. Swapping the camera
+		// with both bots on must not restart either route or forget a target.
+		const int Role = i ^ g_Config.m_ClDummy;
+		if(Role == 0 ? MainBotOn : DummyBotOn)
+			continue;
+		if(m_aBridge[i].m_Tick >= 0 && m_AiNodeBridge.IsConnected())
+		{
+			SBridgeBotCfg Off;
+			Off.m_Slot = i;
+			m_AiNodeBridge.SendConfig(Off);
+		}
+		if(m_aBridge[i].m_Tick >= 0)
+			m_aBridge[i] = {};
+		m_aAiClientId[Role] = -1;
+		m_aLastAiActive[Role] = false;
+		m_aBridgeFireRevision[i] = 0;
+	}
+	if(!ThirdBotOn && m_AiNodeBridge.IsConnected())
+	{
+		SBridgeBotCfg Off;
+		Off.m_Slot = 2;
+		m_AiNodeBridge.SendConfig(Off);
+	}
+	const bool LocalSlotOn = (Slot == 0 ? MainBotOn : DummyBotOn);
+	if(!LocalSlotOn && !ThirdBotOn)
+		return;
+
+	if(!m_AiNodeBridge.EnsureStarted())
+		return;
+	m_AiNodeBridge.Poll();
+	if(!m_AiNodeBridge.IsConnected())
+		return;
+
+	std::string Reply;
+	while(m_AiNodeBridge.ConsumeReply(Reply))
+		GameClient()->m_Chat.Echo(Reply.c_str());
+
+	if(ThirdBotOn && Conn == g_Config.m_ClDummy)
+	{
+		char aThirdHost[128] = "127.0.0.1";
+		int ThirdPort = 8303;
+		const char *pAddr3 = Client()->ConnectAddressString();
+		if(pAddr3 && pAddr3[0])
+		{
+			str_copy(aThirdHost, pAddr3, sizeof(aThirdHost));
+			char *pColon3 = std::strrchr(aThirdHost, ':');
+			if(pColon3 && pColon3[1])
+			{
+				*pColon3 = '\0';
+				ThirdPort = std::max(1, str_toint(pColon3 + 1));
+			}
+		}
+		const int ThirdMode = std::clamp(g_Config.m_ClArgonAiThirdMode, 0, 4);
+		const char *pThirdWb = ThirdMode == 2 ? "left" : ThirdMode == 3 ? "right" :
+						       ThirdMode == 4          ? "auto" :
+										 "off";
+		std::vector<std::string> vFriendNames;
+		std::vector<std::string> vWarNames;
+		auto AddUniqueName = [](std::vector<std::string> &vList, const char *pName) {
+			if(!pName || !pName[0])
+				return;
+			for(const std::string &Existing : vList)
+			{
+				if(str_comp_nocase(Existing.c_str(), pName) == 0)
+					return;
+			}
+			vList.emplace_back(pName);
+		};
+		const int MainLocalId = GameClient()->m_aLocalIds[0];
+		const int DummyLocalId = Client()->DummyConnected() ? GameClient()->m_aLocalIds[1] : -1;
+		const int MainTeam = (MainLocalId >= 0 && MainLocalId < MAX_CLIENTS) ? GameClient()->m_Teams.Team(MainLocalId) : 0;
+		if(MainLocalId >= 0 && MainLocalId < MAX_CLIENTS)
+			AddUniqueName(vFriendNames, GameClient()->m_aClients[MainLocalId].m_aName);
+		if(DummyLocalId >= 0 && DummyLocalId < MAX_CLIENTS)
+			AddUniqueName(vFriendNames, GameClient()->m_aClients[DummyLocalId].m_aName);
+		for(int i = 0; i < MAX_CLIENTS; i++)
+		{
+			if(!GameClient()->m_aClients[i].m_Active || !GameClient()->m_aClients[i].m_aName[0] || IsThirdBotClient(i))
+				continue;
+			const bool SameNonZeroTeam = MainTeam > 0 && GameClient()->m_Teams.Team(i) == MainTeam;
+			const bool Friendly = IsTeamPlayer(i) || SameNonZeroTeam ||
+					      (g_Config.m_ClArgonAimbotIgnoreFriends && GameClient()->m_aClients[i].m_Friend);
+			if(Friendly)
+				AddUniqueName(vFriendNames, GameClient()->m_aClients[i].m_aName);
+			else if(MainLocalId >= 0 && IsWarPlayer(i))
+				AddUniqueName(vWarNames, GameClient()->m_aClients[i].m_aName);
+		}
+		std::sort(vFriendNames.begin(), vFriendNames.end());
+		std::sort(vWarNames.begin(), vWarNames.end());
+		auto JoinLines = [](const std::vector<std::string> &vList) {
+			std::string Out;
+			for(const std::string &Item : vList)
+			{
+				if(!Out.empty())
+					Out.push_back('\n');
+				Out += Item;
+			}
+			return Out;
+		};
+		const std::string FriendsStr = JoinLines(vFriendNames);
+		const std::string WarsStr = JoinLines(vWarNames);
+		const int PrimaryMateId = (MainLocalId >= 0 && MainLocalId < MAX_CLIENTS) ? MainLocalId : DummyLocalId;
+		const int SecondaryMateId = (MainLocalId >= 0 && MainLocalId < MAX_CLIENTS && DummyLocalId >= 0 && DummyLocalId < MAX_CLIENTS && DummyLocalId != MainLocalId) ? DummyLocalId : -1;
+		SBridgeBotCfg Cfg3;
+		Cfg3.m_Slot = 2;
+		Cfg3.m_Active = true;
+		Cfg3.m_OwnId = -1;
+		Cfg3.m_Strong = g_Config.m_ClArgonAiStrong != 0;
+		Cfg3.m_Experimental = g_Config.m_ClArgonAiExperimental != 0;
+		Cfg3.m_FinishBlock = g_Config.m_ClArgonAiFinishBlock != 0;
+		Cfg3.m_pWbMode = pThirdWb;
+		Cfg3.m_PartnerId = PrimaryMateId;
+		Cfg3.m_pPartnerName = (PrimaryMateId >= 0 && PrimaryMateId < MAX_CLIENTS) ? GameClient()->m_aClients[PrimaryMateId].m_aName : "";
+		Cfg3.m_pPartnerClan = (PrimaryMateId >= 0 && PrimaryMateId < MAX_CLIENTS) ? GameClient()->m_aClients[PrimaryMateId].m_aClan : "";
+		Cfg3.m_SecondPartnerId = SecondaryMateId;
+		Cfg3.m_pSecondPartnerName = (SecondaryMateId >= 0 && SecondaryMateId < MAX_CLIENTS) ? GameClient()->m_aClients[SecondaryMateId].m_aName : "";
+		Cfg3.m_pExtraFriends = FriendsStr.c_str();
+		Cfg3.m_pExtraWars = WarsStr.c_str();
+		Cfg3.m_pName = g_Config.m_ClArgonAiThirdName[0] ? g_Config.m_ClArgonAiThirdName : "ArgonBot3";
+		Cfg3.m_pClan = g_Config.m_ClArgonAiThirdClan;
+		Cfg3.m_pSkin = g_Config.m_ClArgonAiThirdSkin[0] ? g_Config.m_ClArgonAiThirdSkin : "default";
+		Cfg3.m_pHost = aThirdHost;
+		Cfg3.m_Port = ThirdPort;
+		m_AiNodeBridge.SendConfig(Cfg3);
+	}
+	if(!LocalSlotOn)
+		return;
+
+	// Send the actual loaded map before creating either controller.
+	if(!GameClient()->Map() || !GameClient()->Map()->IsLoaded())
+		return;
+	const char *pMapName = Client()->ServerInfo().m_aMap[0] ? Client()->ServerInfo().m_aMap : GameClient()->Map()->BaseName();
+	if(!m_AiNodeBridge.HasSentMap(pMapName))
+	{
+		const char *pRelPath = GameClient()->Map()->Path();
+		if(pMapName && pMapName[0] && pRelPath && pRelPath[0])
+		{
+			char aOpenedPath[IO_MAX_PATH_LENGTH] = {};
+			IOHANDLE MapHandle = Storage()->OpenFile(pRelPath, IOFLAG_READ, IStorage::TYPE_ALL, aOpenedPath, sizeof(aOpenedPath));
+			if(MapHandle)
+			{
+				io_close(MapHandle);
+				char aAbsPath[IO_MAX_PATH_LENGTH] = {};
+				if(aOpenedPath[0] && !fs_is_relative_path(aOpenedPath))
+				{
+					m_AiNodeBridge.SendMap(pMapName, aOpenedPath);
+				}
+				else if(aOpenedPath[0] && fs_is_relative_path(aOpenedPath))
+				{
+					if(fs_getcwd(aAbsPath, sizeof(aAbsPath)))
+					{
+						str_append(aAbsPath, "/");
+						str_append(aAbsPath, aOpenedPath);
+						if(fs_is_file(aAbsPath))
+							m_AiNodeBridge.SendMap(pMapName, aAbsPath);
+					}
+				}
+				if(!m_AiNodeBridge.HasSentMap(pMapName))
+				{
+					void *pMapData = nullptr;
+					unsigned MapLen = 0;
+					if(Storage()->ReadFile(pRelPath, IStorage::TYPE_ALL, &pMapData, &MapLen) && pMapData && MapLen > 0)
+					{
+						m_AiNodeBridge.SendMap(pMapName, nullptr, pMapData, (int)MapLen);
+						free(pMapData);
+					}
+				}
+			}
+		}
+	}
+
+	if(!m_AiNodeBridge.HasSentMap(pMapName))
+		return;
+
+	auto AppendEsc = [](std::string &Dst, const char *pStr) {
+		Dst.push_back('"');
+		if(pStr)
+		{
+			for(const unsigned char *p = (const unsigned char *)pStr; *p != 0; p++)
+			{
+				unsigned char c = *p;
+				if(c == '"' || c == '\\')
+				{
+					Dst.push_back('\\');
+					Dst.push_back((char)c);
+				}
+				else if(c >= 0x20)
+				{
+					Dst.push_back((char)c);
+				}
+			}
+		}
+		Dst.push_back('"');
+	};
+
+	// A spectator's view can omit both the dummy and its nearby targets.
+	// Use this connection's own IDs, characters, player latency and weapons.
+	const CNetObj_PlayerInfo *apPlayers[MAX_CLIENTS] = {};
+	const CNetObj_ClientInfo *apClients[MAX_CLIENTS] = {};
+	int OwnId = -1;
+	for(int i = 0; i < pSnap->NumItems(); ++i)
+	{
+		const auto *pItem = pSnap->GetItem(i);
+		const int Id = pItem->Id();
+		if(Id < 0 || Id >= MAX_CLIENTS)
+			continue;
+		const int Type = pSnap->GetItemType(i);
+		if(Type == NETOBJTYPE_PLAYERINFO && pSnap->GetItemSize(i) >= (int)sizeof(CNetObj_PlayerInfo))
+		{
+			apPlayers[Id] = reinterpret_cast<const CNetObj_PlayerInfo *>(pItem->Data());
+			if(apPlayers[Id]->m_Local)
+				OwnId = Id;
+		}
+		else if(Type == NETOBJTYPE_CLIENTINFO && pSnap->GetItemSize(i) >= (int)sizeof(CNetObj_ClientInfo))
+			apClients[Id] = reinterpret_cast<const CNetObj_ClientInfo *>(pItem->Data());
+	}
+	if(OwnId < 0 || OwnId != GameClient()->m_aLocalIds[Conn])
+		return;
+	auto &State = m_aBridge[Conn];
+	if(State.m_OwnId != OwnId || SnapTick < State.m_Tick)
+		State = {};
+	if(SnapTick == State.m_Tick)
+		return;
+	State.m_Tick = SnapTick;
+	State.m_OwnId = OwnId;
+	const int PartnerId = Client()->DummyConnected() ? GameClient()->m_aLocalIds[!Conn] : -1;
+	const int AiMode = std::clamp(g_Config.m_ClArgonAiMode, 0, 4);
+	const char *pWbStr = AiMode == 2 ? "left" : AiMode == 3 ? "right" :
+					    AiMode == 4         ? "auto" :
+								  "off";
+
+	char aHost[128] = "127.0.0.1";
+	int ServerPort = 8303;
+	const char *pAddr = Client()->ConnectAddressString();
+	if(pAddr && pAddr[0])
+	{
+		str_copy(aHost, pAddr, sizeof(aHost));
+		char *pColon = std::strrchr(aHost, ':');
+		if(pColon && pColon[1])
+		{
+			*pColon = '\0';
+			ServerPort = std::max(1, str_toint(pColon + 1));
+		}
+	}
+
+	SBridgeBotCfg Cfg;
+	Cfg.m_Slot = Conn;
+	Cfg.m_Active = true;
+	Cfg.m_OwnId = OwnId;
+	Cfg.m_Strong = g_Config.m_ClArgonAiStrong != 0;
+	Cfg.m_Experimental = g_Config.m_ClArgonAiExperimental != 0;
+	Cfg.m_FinishBlock = g_Config.m_ClArgonAiFinishBlock != 0;
+	Cfg.m_pWbMode = pWbStr;
+	if(PartnerId >= 0 && PartnerId < MAX_CLIENTS)
+	{
+		Cfg.m_PartnerId = PartnerId;
+		Cfg.m_pPartnerName = GameClient()->m_aClients[PartnerId].m_aName;
+		Cfg.m_pPartnerClan = GameClient()->m_aClients[PartnerId].m_aClan;
+	}
+	Cfg.m_pName = GameClient()->m_aClients[OwnId].m_aName;
+	Cfg.m_pClan = GameClient()->m_aClients[OwnId].m_aClan;
+	Cfg.m_pSkin = GameClient()->m_aClients[OwnId].m_aSkinName;
+	Cfg.m_pHost = aHost;
+	Cfg.m_Port = ServerPort;
+	m_AiNodeBridge.SendConfig(Cfg);
+
+	std::string ClientsJson = "[";
+	std::string PlayersJson = "[";
+	std::string DdPlayersJson = "[";
+	bool FirstC = true, FirstP = true, FirstDp = true;
+
+	std::string TeamsJson = "[";
+	const int OurTeam = GameClient()->m_Teams.Team(OwnId);
+	for(int i = 0; i < MAX_CLIENTS; ++i)
+	{
+		int Tm = GameClient()->m_Teams.Team(i);
+		if(i > 0)
+			TeamsJson.push_back(',');
+		TeamsJson += std::to_string(Tm);
+		if(!apPlayers[i] && !apClients[i])
+			continue;
+		char aName[MAX_NAME_LENGTH] = {};
+		char aClan[MAX_CLAN_LENGTH] = {};
+		if(const auto *pInfo = apClients[i])
+		{
+			IntsToStr(pInfo->m_aName, std::size(pInfo->m_aName), aName, sizeof(aName));
+			IntsToStr(pInfo->m_aClan, std::size(pInfo->m_aClan), aClan, sizeof(aClan));
+		}
+		else
+		{
+			str_copy(aName, GameClient()->m_aClients[i].m_aName);
+			str_copy(aClan, GameClient()->m_aClients[i].m_aClan);
+		}
+
+		if(!FirstC)
+			ClientsJson.push_back(',');
+		FirstC = false;
+		ClientsJson += "{\"id\":" + std::to_string(i) + ",\"name\":";
+		AppendEsc(ClientsJson, aName);
+		ClientsJson += ",\"clan\":";
+		AppendEsc(ClientsJson, aClan);
+		// Transient client relations must never be written into the standalone bot's lists.
+		const bool IsThirdBot = IsThirdBotClient(i, aName);
+		const bool Friendly = IsTeamPlayer(i) || IsThirdBot || (OurTeam > 0 && Tm == OurTeam) ||
+				      (g_Config.m_ClArgonAimbotIgnoreFriends && GameClient()->m_aClients[i].m_Friend);
+		if(Friendly)
+			ClientsJson += ",\"relation\":\"friend\"";
+		else if(GameClient()->m_aLocalIds[0] >= 0 && IsWarPlayer(i))
+			ClientsJson += ",\"relation\":\"war\"";
+		ClientsJson.push_back('}');
+
+		const CNetObj_PlayerInfo *pPi = apPlayers[i];
+		if(pPi)
+		{
+			if(!FirstP)
+				PlayersJson.push_back(',');
+			FirstP = false;
+			PlayersJson += "{\"local\":" + std::to_string(pPi->m_Local) +
+				       ",\"client_id\":" + std::to_string(pPi->m_ClientId) +
+				       ",\"team\":" + std::to_string(pPi->m_Team) +
+				       ",\"score\":" + std::to_string(pPi->m_Score) +
+				       ",\"latency\":" + std::to_string(pPi->m_Latency) + "}";
+		}
+	}
+	ClientsJson.push_back(']');
+	PlayersJson.push_back(']');
+	std::string SwitchesJson = "[";
+	std::string PickupsJson = "[";
+	std::string KillsJson = "[";
+	for(const auto &Kill : State.m_vKills)
+	{
+		if(KillsJson.size() > 1)
+			KillsJson.push_back(',');
+		KillsJson += "{\"killer_id\":" + std::to_string(Kill.m_Killer) +
+			     ",\"victim_id\":" + std::to_string(Kill.m_Victim) + ",\"weapon\":" + std::to_string(Kill.m_Weapon) + "}";
+	}
+	State.m_vKills.clear();
+	KillsJson.push_back(']');
+	TeamsJson.push_back(']');
+
+	std::string CharsJson = "[";
+	std::string DdCharsJson = "[";
+	std::string ProjsJson = "[";
+	std::string LasersJson = "[";
+	std::string ExProjsJson = "[";
+	std::string ExLasersJson = "[";
+	std::string HitsJson = "[";
+	bool FirstCh = true, FirstDc = true, FirstPr = true, FirstLa = true, FirstEp = true, FirstEl = true, FirstHit = true;
+	int GameInfoFlags2 = 0;
+	bool HasGameInfoEx = false;
+
+	const int NumItems = pSnap->NumItems();
+	for(int idx = 0; idx < NumItems; idx++)
+	{
+		IClient::CSnapItem Item;
+		Item.m_Id = pSnap->GetItem(idx)->Id();
+		Item.m_Type = pSnap->GetItemType(idx);
+		Item.m_pData = pSnap->GetItem(idx)->Data();
+		Item.m_DataSize = pSnap->GetItemSize(idx);
+		if(!Item.m_pData)
+			continue;
+		if(Item.m_Type == NETOBJTYPE_CHARACTER && Item.m_DataSize >= (int)sizeof(CNetObj_Character))
+		{
+			const auto *pC = static_cast<const CNetObj_Character *>(Item.m_pData);
+			if(!FirstCh)
+				CharsJson.push_back(',');
+			FirstCh = false;
+			char aBuf[512];
+			std::snprintf(
+				aBuf,
+				sizeof(aBuf),
+				"{\"client_id\":%d,\"player_flags\":%d,\"health\":%d,\"armor\":%d,\"ammo_count\":%d,\"weapon\":%d,\"emote\":%d,\"attack_tick\":%d,"
+				"\"character_core\":{\"tick\":%d,\"x\":%d,\"y\":%d,\"vel_x\":%d,\"vel_y\":%d,\"angle\":%d,\"direction\":%d,\"jumped\":%d,"
+				"\"hooked_player\":%d,\"hook_state\":%d,\"hook_tick\":%d,\"hook_x\":%d,\"hook_y\":%d,\"hook_dx\":%d,\"hook_dy\":%d}}",
+				Item.m_Id, pC->m_PlayerFlags, pC->m_Health, pC->m_Armor, pC->m_AmmoCount, pC->m_Weapon, pC->m_Emote, pC->m_AttackTick,
+				pC->m_Tick, pC->m_X, pC->m_Y, pC->m_VelX, pC->m_VelY, pC->m_Angle, pC->m_Direction, pC->m_Jumped,
+				pC->m_HookedPlayer, pC->m_HookState, pC->m_HookTick, pC->m_HookX, pC->m_HookY, pC->m_HookDx, pC->m_HookDy);
+			CharsJson.append(aBuf);
+		}
+		else if(Item.m_Type == NETOBJTYPE_DDNETCHARACTER && Item.m_DataSize >= (int)sizeof(CNetObj_DDNetCharacter))
+		{
+			const auto *pDc = static_cast<const CNetObj_DDNetCharacter *>(Item.m_pData);
+			if(!FirstDc)
+				DdCharsJson.push_back(',');
+			FirstDc = false;
+			char aBuf[512];
+			std::snprintf(
+				aBuf,
+				sizeof(aBuf),
+				"{\"id\":%d,\"m_Flags\":%d,\"m_FreezeEnd\":%d,\"m_Jumps\":%d,\"m_JumpedTotal\":%d,\"m_FreezeStart\":%d,\"m_StrongWeakID\":%d,\"m_TeleCheckpoint\":%d,\"m_NinjaActivationTick\":%d}",
+				Item.m_Id, pDc->m_Flags, pDc->m_FreezeEnd, pDc->m_Jumps, pDc->m_JumpedTotal, pDc->m_FreezeStart, pDc->m_StrongWeakId, pDc->m_TeleCheckpoint, pDc->m_NinjaActivationTick);
+			DdCharsJson.append(aBuf);
+		}
+		else if(Item.m_Type == NETOBJTYPE_PROJECTILE && Item.m_DataSize >= (int)sizeof(CNetObj_Projectile))
+		{
+			const auto *pPr = static_cast<const CNetObj_Projectile *>(Item.m_pData);
+			if(!FirstPr)
+				ProjsJson.push_back(',');
+			FirstPr = false;
+			char aBuf[192];
+			std::snprintf(aBuf, sizeof(aBuf), "{\"x\":%d,\"y\":%d,\"vel_x\":%d,\"vel_y\":%d,\"type_\":%d,\"start_tick\":%d}", pPr->m_X, pPr->m_Y, pPr->m_VelX, pPr->m_VelY, pPr->m_Type, pPr->m_StartTick);
+			ProjsJson.append(aBuf);
+		}
+		else if(Item.m_Type == NETOBJTYPE_LASER && Item.m_DataSize >= (int)sizeof(CNetObj_Laser))
+		{
+			const auto *pLa = static_cast<const CNetObj_Laser *>(Item.m_pData);
+			if(!FirstLa)
+				LasersJson.push_back(',');
+			FirstLa = false;
+			char aBuf[160];
+			std::snprintf(aBuf, sizeof(aBuf), "{\"x\":%d,\"y\":%d,\"from_x\":%d,\"from_y\":%d,\"start_tick\":%d}", pLa->m_X, pLa->m_Y, pLa->m_FromX, pLa->m_FromY, pLa->m_StartTick);
+			LasersJson.append(aBuf);
+		}
+		else if(Item.m_Type == NETOBJTYPE_DDNETPROJECTILE && Item.m_DataSize >= 40)
+		{
+			const int *pInts = static_cast<const int *>(Item.m_pData);
+			const int N = std::min(12, Item.m_DataSize / 4);
+			if(!FirstEp)
+				ExProjsJson.push_back(',');
+			FirstEp = false;
+			ExProjsJson += "{\"id\":" + std::to_string(Item.m_Id) + ",\"data\":[";
+			for(int k = 0; k < N; k++)
+			{
+				if(k > 0)
+					ExProjsJson.push_back(',');
+				ExProjsJson += std::to_string(pInts[k]);
+			}
+			ExProjsJson += "]}";
+		}
+		else if(Item.m_Type == NETOBJTYPE_DDNETLASER && Item.m_DataSize >= 24)
+		{
+			const int *pInts = static_cast<const int *>(Item.m_pData);
+			const int N = std::min(10, Item.m_DataSize / 4);
+			if(!FirstEl)
+				ExLasersJson.push_back(',');
+			FirstEl = false;
+			ExLasersJson += "{\"id\":" + std::to_string(Item.m_Id) + ",\"data\":[";
+			for(int k = 0; k < N; k++)
+			{
+				if(k > 0)
+					ExLasersJson.push_back(',');
+				ExLasersJson += std::to_string(pInts[k]);
+			}
+			ExLasersJson += "]}";
+		}
+		else if(Item.m_Type == NETOBJTYPE_DDNETPLAYER && Item.m_DataSize >= (int)sizeof(CNetObj_DDNetPlayer))
+		{
+			const auto *pPlayer = static_cast<const CNetObj_DDNetPlayer *>(Item.m_pData);
+			if(!FirstDp)
+				DdPlayersJson.push_back(',');
+			FirstDp = false;
+			DdPlayersJson += "{\"id\":" + std::to_string(Item.m_Id) +
+					 ",\"flags\":" + std::to_string(pPlayer->m_Flags) +
+					 ",\"finishSec\":" + std::to_string(pPlayer->m_FinishTimeSeconds) +
+					 ",\"finishMs\":" + std::to_string(pPlayer->m_FinishTimeMillis) + "}";
+		}
+		else if(Item.m_Type == NETOBJTYPE_SWITCHSTATE || Item.m_Type == NETOBJTYPE_DDNETPICKUP)
+		{
+			const bool SwitchState = Item.m_Type == NETOBJTYPE_SWITCHSTATE;
+			std::string &Json = SwitchState ? SwitchesJson : PickupsJson;
+			if(Json.size() > 1)
+				Json.push_back(',');
+			Json += (SwitchState ? "{\"team\":" : "{\"id\":") + std::to_string(Item.m_Id) + ",\"data\":[";
+			const int *pInts = static_cast<const int *>(Item.m_pData);
+			for(int k = 0; k < Item.m_DataSize / (int)sizeof(int); ++k)
+			{
+				if(k)
+					Json.push_back(',');
+				Json += std::to_string(pInts[k]);
+			}
+			Json += "]}";
+		}
+		else if(Item.m_Type == NETOBJTYPE_GAMEINFOEX && Item.m_DataSize >= 3 * (int)sizeof(int))
+		{
+			const auto *pGi = static_cast<const CNetObj_GameInfoEx *>(Item.m_pData);
+			GameInfoFlags2 = pGi->m_Flags2;
+			HasGameInfoEx = true;
+		}
+		else if(Item.m_Type == NETEVENTTYPE_HAMMERHIT && Item.m_DataSize >= (int)sizeof(CNetEvent_HammerHit))
+		{
+			const auto *pEv = static_cast<const CNetEvent_HammerHit *>(Item.m_pData);
+			if(!FirstHit)
+				HitsJson.push_back(',');
+			FirstHit = false;
+			HitsJson += "{\"x\":" + std::to_string(pEv->m_X) + ",\"y\":" + std::to_string(pEv->m_Y) + "}";
+		}
+	}
+	DdPlayersJson.push_back(']');
+	SwitchesJson.push_back(']');
+	PickupsJson.push_back(']');
+	CharsJson.push_back(']');
+	DdCharsJson.push_back(']');
+	ProjsJson.push_back(']');
+	LasersJson.push_back(']');
+	ExProjsJson.push_back(']');
+	ExLasersJson.push_back(']');
+	HitsJson.push_back(']');
+
+	std::string PreInJson = "[";
+	for(const auto &Pi : State.m_vPreInputs)
+	{
+		if(PreInJson.size() > 1)
+			PreInJson.push_back(',');
+		char aBuf[384];
+		std::snprintf(aBuf, sizeof(aBuf),
+			"{\"owner\":%d,\"tick\":%d,\"direction\":%d,\"targetX\":%d,\"targetY\":%d,\"jump\":%d,\"fire\":%d,\"hook\":%d,\"wantedWeapon\":%d,\"nextWeapon\":%d,\"prevWeapon\":%d}",
+			Pi.m_Owner, Pi.m_IntendedTick, Pi.m_Direction, Pi.m_TargetX, Pi.m_TargetY, Pi.m_Jump, Pi.m_Fire, Pi.m_Hook, Pi.m_WantedWeapon, Pi.m_NextWeapon, Pi.m_PrevWeapon);
+		PreInJson.append(aBuf);
+	}
+	State.m_vPreInputs.clear();
+	PreInJson.push_back(']');
+
+	// Report what actually went out, including the tick a held input changed.
+	// A snapshot can arrive several ticks before the displayed game state.
+	const int Lead = std::clamp(Client()->PredGameTick(g_Config.m_ClDummy) - SnapTick, 0, 12);
+	std::string Sent = "[";
+	while(State.m_Applied.size() > 1 && State.m_Applied[1].m_Tick <= SnapTick)
+		State.m_Applied.pop_front();
+	for(const auto &Old : State.m_Applied)
+	{
+		const auto &In = Old.m_Input;
+		if(Sent.size() > 1)
+			Sent.push_back(',');
+		char aBuf[256];
+		std::snprintf(aBuf, sizeof(aBuf), "[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d]",
+			Old.m_Tick, In.m_Direction, In.m_TargetX, In.m_TargetY, In.m_Jump, In.m_Fire, In.m_Hook,
+			In.m_PlayerFlags, In.m_WantedWeapon, In.m_NextWeapon, In.m_PrevWeapon);
+		Sent.append(aBuf);
+	}
+	Sent.push_back(']');
+
+	std::string TuneJson = "[";
+	const CTuningParams &Tune = GameClient()->m_aTuning[Conn];
+	for(int i = 0; i < CTuningParams::Num(); ++i)
+	{
+		if(i)
+			TuneJson.push_back(',');
+		TuneJson += std::to_string(Tune.NetworkArray()[i]);
+	}
+	TuneJson.push_back(']');
+	std::string Msg = "{\"type\":\"snap\",\"slot\":" + std::to_string(Conn) +
+			  ",\"tick\":" + std::to_string(SnapTick) +
+			  ",\"ownId\":" + std::to_string(OwnId) +
+			  (HasGameInfoEx ? (",\"gameInfoFlags2\":" + std::to_string(GameInfoFlags2)) : std::string()) +
+			  ",\"lead\":" + std::to_string(Lead + State.m_ExtraTicks) +
+			  ",\"sent\":" + Sent +
+			  ",\"teams\":" + TeamsJson +
+			  ",\"tuneParams\":" + TuneJson +
+			  ",\"switches\":" + SwitchesJson +
+			  ",\"pickups\":" + PickupsJson +
+			  ",\"kills\":" + KillsJson +
+			  (!FirstHit ? (",\"hammerHits\":" + HitsJson) : std::string()) +
+			  (PreInJson.size() > 2 ? (",\"preInputs\":" + PreInJson) : std::string()) +
+			  ",\"clients\":" + ClientsJson +
+			  ",\"players\":" + PlayersJson +
+			  (!FirstDp ? (",\"ddnetPlayers\":" + DdPlayersJson) : std::string()) +
+			  ",\"chars\":" + CharsJson +
+			  ",\"ddnetChars\":" + DdCharsJson +
+			  (!FirstPr ? (",\"projs\":" + ProjsJson) : std::string()) +
+			  (!FirstLa ? (",\"lasers\":" + LasersJson) : std::string()) +
+			  (!FirstEp ? (",\"exProjs\":" + ExProjsJson) : std::string()) +
+			  (!FirstEl ? (",\"exLasers\":" + ExLasersJson) : std::string()) +
+			  "}\n";
+	m_AiNodeBridge.SendLine(Msg);
 }
 
 void CArgon::Notify(const char *pMsg, ColorRGBA Color, const char *pTitle)
@@ -549,17 +1196,17 @@ void CArgon::ConOptimize(IConsole::IResult *pResult, void *pUserData)
 	g_Config.m_ClPredict = 1;
 	g_Config.m_ClPredictDummy = 1;
 	g_Config.m_ClAntiPing = 1;
-	g_Config.m_ClAntiPingSmooth = 1;      // Smooth interpolated movement of other tees
-	g_Config.m_ClAntiPingPreInput = 1;    // Responsive pre-input prediction
-	g_Config.m_ClSubTickAiming = 1;       // Sub-tick aiming precision
-	g_Config.m_ClDyncamSmoothness = 50;   // Smooth camera interpolation
+	g_Config.m_ClAntiPingSmooth = 1; // Smooth interpolated movement of other tees
+	g_Config.m_ClAntiPingPreInput = 1; // Responsive pre-input prediction
+	g_Config.m_ClSubTickAiming = 1; // Sub-tick aiming precision
+	g_Config.m_ClDyncamSmoothness = 50; // Smooth camera interpolation
 	g_Config.m_ClDyncamStabilizing = 50;
-	g_Config.m_GfxVsync = 0;              // 0 VSync for absolute minimum input latency
-	g_Config.m_GfxFsaaSamples = 0;        // 0 MSAA to eliminate GPU render pass stalls
-	g_Config.m_GfxAsyncRenderOld = 1;     // Async frame pipeline
-	g_Config.m_GfxRefreshRate = 0;        // Uncap render framerate
-	g_Config.m_ClRefreshRate = 0;         // Uncap game ticks / updates
-	g_Config.m_ClShowfps = 1;             // Show FPS counter in top-right
+	g_Config.m_GfxVsync = 0; // 0 VSync for absolute minimum input latency
+	g_Config.m_GfxFsaaSamples = 0; // 0 MSAA to eliminate GPU render pass stalls
+	g_Config.m_GfxAsyncRenderOld = 1; // Async frame pipeline
+	g_Config.m_GfxRefreshRate = 0; // Uncap render framerate
+	g_Config.m_ClRefreshRate = 0; // Uncap game ticks / updates
+	g_Config.m_ClShowfps = 1; // Show FPS counter in top-right
 
 	pThis->Notify("Argon: Max Smoothness & High FPS Profile Active!", ColorRGBA(0.2f, 1.0f, 0.5f, 1.0f));
 }
@@ -572,17 +1219,17 @@ void CArgon::SwitchDummyPreset(int Slot)
 	g_Config.m_ClArgonDummySlot = Slot;
 
 	const char *pName = (Slot == 1) ? g_Config.m_ClArgonDummyName1 :
-	                    (Slot == 2) ? g_Config.m_ClArgonDummyName2 :
-	                    (Slot == 3) ? g_Config.m_ClArgonDummyName3 :
-	                                  g_Config.m_ClArgonDummyName4;
+			    (Slot == 2) ? g_Config.m_ClArgonDummyName2 :
+			    (Slot == 3) ? g_Config.m_ClArgonDummyName3 :
+					  g_Config.m_ClArgonDummyName4;
 	const char *pClan = (Slot == 1) ? g_Config.m_ClArgonDummyClan1 :
-	                    (Slot == 2) ? g_Config.m_ClArgonDummyClan2 :
-	                    (Slot == 3) ? g_Config.m_ClArgonDummyClan3 :
-	                                  g_Config.m_ClArgonDummyClan4;
+			    (Slot == 2) ? g_Config.m_ClArgonDummyClan2 :
+			    (Slot == 3) ? g_Config.m_ClArgonDummyClan3 :
+					  g_Config.m_ClArgonDummyClan4;
 	const char *pSkin = (Slot == 1) ? g_Config.m_ClArgonDummySkin1 :
-	                    (Slot == 2) ? g_Config.m_ClArgonDummySkin2 :
-	                    (Slot == 3) ? g_Config.m_ClArgonDummySkin3 :
-	                                  g_Config.m_ClArgonDummySkin4;
+			    (Slot == 2) ? g_Config.m_ClArgonDummySkin2 :
+			    (Slot == 3) ? g_Config.m_ClArgonDummySkin3 :
+					  g_Config.m_ClArgonDummySkin4;
 
 	str_copy(g_Config.m_ClDummyName, pName);
 	str_copy(g_Config.m_ClDummyClan, pClan);
@@ -610,13 +1257,13 @@ void CArgon::LaunchDummyInstance(int Slot)
 		Slot = g_Config.m_ClArgonDummySlot;
 
 	const char *pName = (Slot == 1) ? g_Config.m_ClArgonDummyName1 :
-	                    (Slot == 2) ? g_Config.m_ClArgonDummyName2 :
-	                    (Slot == 3) ? g_Config.m_ClArgonDummyName3 :
-	                                  g_Config.m_ClArgonDummyName4;
+			    (Slot == 2) ? g_Config.m_ClArgonDummyName2 :
+			    (Slot == 3) ? g_Config.m_ClArgonDummyName3 :
+					  g_Config.m_ClArgonDummyName4;
 	const char *pClan = (Slot == 1) ? g_Config.m_ClArgonDummyClan1 :
-	                    (Slot == 2) ? g_Config.m_ClArgonDummyClan2 :
-	                    (Slot == 3) ? g_Config.m_ClArgonDummyClan3 :
-	                                  g_Config.m_ClArgonDummyClan4;
+			    (Slot == 2) ? g_Config.m_ClArgonDummyClan2 :
+			    (Slot == 3) ? g_Config.m_ClArgonDummyClan3 :
+					  g_Config.m_ClArgonDummyClan4;
 
 	const char *pServerAddr = Client()->ConnectAddressString();
 	char aScriptBuf[512];
@@ -629,7 +1276,7 @@ void CArgon::LaunchDummyInstance(int Slot)
 		str_format(aScriptBuf, sizeof(aScriptBuf), "player_name \"%s\"; player_clan \"%s\"", pName, pClan);
 	}
 
-	const char *apArgs[1] = { aScriptBuf };
+	const char *apArgs[1] = {aScriptBuf};
 	PROCESS Proc = process_execute("ArgonClient.exe", EShellExecuteWindowState::FOREGROUND, apArgs, 1);
 	if(Proc == INVALID_PROCESS)
 	{
@@ -890,7 +1537,7 @@ void CArgon::RemoveWarPlayer(const char *pName)
 
 	GameClient()->m_WarList.RemoveWarEntryInGame(1, aTargetName, false);
 	auto &vEntries = GameClient()->m_WarList.m_vWarEntries;
-	for(auto it = vEntries.begin(); it != vEntries.end(); )
+	for(auto it = vEntries.begin(); it != vEntries.end();)
 	{
 		if(str_find_nocase(it->m_aName, aTargetName) != nullptr && it->m_pWarType && str_comp_nocase(it->m_pWarType->m_aWarName, "enemy") == 0)
 			it = vEntries.erase(it);
@@ -911,7 +1558,7 @@ void CArgon::RemoveWarPlayer(const char *pName)
 void CArgon::ClearWarList()
 {
 	auto &vEntries = GameClient()->m_WarList.m_vWarEntries;
-	for(auto it = vEntries.begin(); it != vEntries.end(); )
+	for(auto it = vEntries.begin(); it != vEntries.end();)
 	{
 		if(it->m_pWarType && str_comp_nocase(it->m_pWarType->m_aWarName, "enemy") == 0)
 			it = vEntries.erase(it);
@@ -1021,7 +1668,7 @@ void CArgon::RemoveTeamPlayer(const char *pName)
 
 	GameClient()->m_WarList.RemoveWarEntryInGame(2, aTargetName, false);
 	auto &vEntries = GameClient()->m_WarList.m_vWarEntries;
-	for(auto it = vEntries.begin(); it != vEntries.end(); )
+	for(auto it = vEntries.begin(); it != vEntries.end();)
 	{
 		if(str_find_nocase(it->m_aName, aTargetName) != nullptr && it->m_pWarType && str_comp_nocase(it->m_pWarType->m_aWarName, "team") == 0)
 			it = vEntries.erase(it);
@@ -1042,7 +1689,7 @@ void CArgon::RemoveTeamPlayer(const char *pName)
 void CArgon::ClearTeamList()
 {
 	auto &vEntries = GameClient()->m_WarList.m_vWarEntries;
-	for(auto it = vEntries.begin(); it != vEntries.end(); )
+	for(auto it = vEntries.begin(); it != vEntries.end();)
 	{
 		if(it->m_pWarType && str_comp_nocase(it->m_pWarType->m_aWarName, "team") == 0)
 			it = vEntries.erase(it);
@@ -1086,6 +1733,34 @@ void CArgon::PrintTeamList()
 	}
 }
 
+bool CArgon::IsThirdBotClient(int ClientId, const char *pNameOverride) const
+{
+	if(g_Config.m_ClArgonAiThirdBot == 0 || ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return false;
+	const int BridgeId = m_AiNodeBridge.ThirdBotClientId();
+	if(BridgeId >= 0)
+		return ClientId == BridgeId;
+	const char *pName = pNameOverride ? pNameOverride : GameClient()->m_aClients[ClientId].m_aName;
+	if(!pName || !pName[0])
+		return false;
+	const char *pThirdName = g_Config.m_ClArgonAiThirdName[0] ? g_Config.m_ClArgonAiThirdName : "ArgonBot3";
+	if(str_comp_nocase(pName, pThirdName) == 0)
+		return true;
+	if(pName[0] == '(')
+	{
+		const char *p = pName + 1;
+		while(*p >= '0' && *p <= '9')
+			++p;
+		if(p > pName + 1 && *p == ')' && p[1] != '\0')
+		{
+			const char *pBare = p + 1;
+			const int BareLen = str_length(pBare);
+			return str_comp_nocase(pBare, pThirdName) == 0 || (BareLen >= 4 && str_comp_nocase_num(pThirdName, pBare, BareLen) == 0);
+		}
+	}
+	return false;
+}
+
 bool CArgon::IsTeamPlayer(int ClientId) const
 {
 	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
@@ -1093,7 +1768,7 @@ bool CArgon::IsTeamPlayer(int ClientId) const
 
 	int MainCid = GameClient()->m_aLocalIds[0];
 	int DummyCid = GameClient()->m_aLocalIds[1];
-	if(ClientId == MainCid || ClientId == DummyCid)
+	if(ClientId == MainCid || ClientId == DummyCid || IsThirdBotClient(ClientId))
 		return true;
 
 	const auto &Data = GameClient()->m_WarList.GetWarData(ClientId);
@@ -1131,6 +1806,153 @@ bool CArgon::OnChatCommand(const char *pLine)
 	const char *pCmd = pLine + 1;
 	while(*pCmd == ' ')
 		pCmd++;
+
+	if(const char *pRest = str_startswith_nocase(pCmd, "ai"))
+	{
+		if(*pRest == '\0' || *pRest == ' ')
+		{
+			while(*pRest == ' ')
+				++pRest;
+			int Slot = -1;
+			if(const char *pMain = str_startswith_nocase(pRest, "main"))
+			{
+				if(*pMain == '\0' || *pMain == ' ')
+				{
+					Slot = 0;
+					pRest = pMain;
+					while(*pRest == ' ')
+						++pRest;
+				}
+			}
+			else if(const char *pDummy = str_startswith_nocase(pRest, "dummy"))
+			{
+				if(*pDummy == '\0' || *pDummy == ' ')
+				{
+					Slot = 1;
+					pRest = pDummy;
+					while(*pRest == ' ')
+						++pRest;
+				}
+			}
+			else if(const char *pBot3 = str_startswith_nocase(pRest, "bot3"))
+			{
+				if(*pBot3 == '\0' || *pBot3 == ' ')
+				{
+					Slot = 2;
+					pRest = pBot3;
+					while(*pRest == ' ')
+						++pRest;
+				}
+			}
+			else if(const char *pThree = str_startswith_nocase(pRest, "3"))
+			{
+				if(*pThree == '\0' || *pThree == ' ')
+				{
+					Slot = 2;
+					pRest = pThree;
+					while(*pRest == ' ')
+						++pRest;
+				}
+			}
+			bool Sent = false;
+			for(int i = 0; i < NUM_DUMMIES; ++i)
+				if((Slot < 0 || Slot == i) && m_AiNodeBridge.SendCommand(g_Config.m_ClDummy ^ i, *pRest ? pRest : "where"))
+					Sent = true;
+			if((Slot < 0 || Slot == 2) && m_AiNodeBridge.SendCommand(2, *pRest ? pRest : "where"))
+				Sent = true;
+			if(!Sent)
+				GameClient()->m_Chat.Echo("[AI] Enable main, dummy, or 3rd bot first and wait for DDNet-AI to start.");
+			return true;
+		}
+	}
+
+	if(const char *pRest = str_startswith_nocase(pCmd, "wb"))
+	{
+		if(*pRest == '\0' || *pRest == ' ')
+		{
+			while(*pRest == ' ')
+				pRest++;
+			if(str_startswith_nocase(pRest, "left") || str_startswith_nocase(pRest, "l"))
+			{
+				g_Config.m_ClArgonAiMode = 2;
+				Notify("DDNet-AI Mode: LEFT WB (Левое ВБ)", ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f));
+			}
+			else if(str_startswith_nocase(pRest, "right") || str_startswith_nocase(pRest, "r"))
+			{
+				g_Config.m_ClArgonAiMode = 3;
+				Notify("DDNet-AI Mode: RIGHT WB (Правое ВБ)", ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f));
+			}
+			else if(str_startswith_nocase(pRest, "auto"))
+			{
+				g_Config.m_ClArgonAiMode = 4;
+				Notify("DDNet-AI Mode: AUTO WB (Авто ВБ)", ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f));
+			}
+			else if(str_startswith_nocase(pRest, "off") || str_startswith_nocase(pRest, "map") || str_startswith_nocase(pRest, "all"))
+			{
+				g_Config.m_ClArgonAiMode = 1;
+				Notify("DDNet-AI Mode: FULL MAP FIGHT (Вся карта)", ColorRGBA(0.3f, 1.0f, 0.5f, 1.0f));
+			}
+			else
+			{
+				g_Config.m_ClArgonAiMode = 4;
+				Notify("Usage: !wb left | right | auto | off (set to AUTO WB)", ColorRGBA(0.9f, 0.8f, 0.3f, 1.0f));
+			}
+			return true;
+		}
+	}
+
+	if(str_comp_nocase(pCmd, "lwb") == 0)
+	{
+		g_Config.m_ClArgonAiMode = 2;
+		Notify("DDNet-AI Mode: LEFT WB", ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f));
+		return true;
+	}
+	if(str_comp_nocase(pCmd, "rwb") == 0)
+	{
+		g_Config.m_ClArgonAiMode = 3;
+		Notify("DDNet-AI Mode: RIGHT WB", ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f));
+		return true;
+	}
+	if(str_comp_nocase(pCmd, "roam") == 0 || str_comp_nocase(pCmd, "fullmap") == 0)
+	{
+		g_Config.m_ClArgonAiMode = 1;
+		Notify("DDNet-AI Mode: FULL MAP FIGHT", ColorRGBA(0.3f, 1.0f, 0.5f, 1.0f));
+		return true;
+	}
+	if(str_comp_nocase(pCmd, "guard") == 0 || str_comp_nocase(pCmd, "bodyguard") == 0)
+	{
+		g_Config.m_ClArgonAiMode = 0;
+		Notify("DDNet-AI Mode: BODYGUARD", ColorRGBA(0.3f, 1.0f, 0.5f, 1.0f));
+		return true;
+	}
+	if(const char *pRest = str_startswith_nocase(pCmd, "strong"))
+	{
+		while(*pRest == ' ')
+			pRest++;
+		if(str_startswith_nocase(pRest, "off") || *pRest == '0')
+			g_Config.m_ClArgonAiStrong = 0;
+		else if(str_startswith_nocase(pRest, "on") || *pRest == '1')
+			g_Config.m_ClArgonAiStrong = 1;
+		else
+			g_Config.m_ClArgonAiStrong ^= 1;
+		Notify(g_Config.m_ClArgonAiStrong ? "DDNet-AI Strong: ON (44x3 50Hz)" : "DDNet-AI Strong: OFF (Light)", ColorRGBA(0.4f, 1.0f, 0.4f, 1.0f));
+		return true;
+	}
+	if(const char *pRest = str_startswith_nocase(pCmd, "setwb"))
+	{
+		while(*pRest == ' ')
+			pRest++;
+		int LocalCid = GameClient()->m_aLocalIds[g_Config.m_ClDummy];
+		if(LocalCid >= 0 && LocalCid < MAX_CLIENTS && GameClient()->m_Snap.m_aCharacters[LocalCid].m_Active)
+		{
+			int Side = str_startswith_nocase(pRest, "r") ? 1 : -1;
+			vec2 Pos = GameClient()->m_aClients[LocalCid].m_Predicted.m_Pos;
+			for(int d = 0; d < NUM_DUMMIES; ++d)
+				m_aAiPlanner[d].SetCustomWbSpot(Side, Pos);
+			Notify(Side > 0 ? "Custom RIGHT WB spot saved!" : "Custom LEFT WB spot saved!", ColorRGBA(0.3f, 1.0f, 0.7f, 1.0f));
+		}
+		return true;
+	}
 
 	if(const char *pRest = str_startswith_nocase(pCmd, "unwar"))
 	{
@@ -1190,8 +2012,8 @@ bool CArgon::OnChatCommand(const char *pLine)
 			pRest++;
 		// Pass through server DDRace commands like !team 1, !team lock, !team join
 		if(*pRest == '\0' || str_isallnum(pRest) || str_comp_nocase(pRest, "lock") == 0 ||
-		   str_comp_nocase(pRest, "unlock") == 0 || str_comp_nocase(pRest, "invite") == 0 ||
-		   str_comp_nocase(pRest, "join") == 0 || str_comp_nocase(pRest, "leave") == 0)
+			str_comp_nocase(pRest, "unlock") == 0 || str_comp_nocase(pRest, "invite") == 0 ||
+			str_comp_nocase(pRest, "join") == 0 || str_comp_nocase(pRest, "leave") == 0)
 		{
 			return false;
 		}
@@ -1250,104 +2072,23 @@ bool CArgon::OnChatCommand(const char *pLine)
 	return false;
 }
 
-
-
 bool CArgon::CollisionIsValid() const
 {
 	return Collision() && Collision()->GetWidth() > 0 && Collision()->GetHeight() > 0;
 }
 
-struct SSimTee
-{
-	vec2 m_Pos;
-	vec2 m_Vel;
-	int m_Jumped;
-	int m_Jumps;
-	int m_HookState;
-	vec2 m_HookPos;
-	int m_HookedPlayer;
-	CTuningParams m_Tuning;
-
-	void Step(const CCollision *pCollision, int Dir, int Jump)
-	{
-		const bool Grounded = pCollision->IsOnGround(m_Pos, 28.0f);
-
-		m_Vel.y += m_Tuning.m_Gravity;
-
-		float MaxSpeed = Grounded ? m_Tuning.m_GroundControlSpeed : m_Tuning.m_AirControlSpeed;
-		float Accel = Grounded ? m_Tuning.m_GroundControlAccel : m_Tuning.m_AirControlAccel;
-		float Friction = Grounded ? m_Tuning.m_GroundFriction : m_Tuning.m_AirFriction;
-
-		if(Jump)
-		{
-			if(Grounded && (!(m_Jumped & 2) || m_Jumps != 0))
-			{
-				m_Vel.y = -m_Tuning.m_GroundJumpImpulse;
-				if(m_Jumps > 1)
-					m_Jumped |= 1;
-				else
-					m_Jumped |= 3;
-			}
-			else if(!(m_Jumped & 2))
-			{
-				m_Vel.y = -m_Tuning.m_AirJumpImpulse;
-				m_Jumped |= 3;
-			}
-		}
-		else
-		{
-			m_Jumped &= ~1;
-		}
-
-		if(Grounded)
-			m_Jumped &= ~2;
-
-		if(Dir < 0)
-			m_Vel.x = SaturatedAdd(-MaxSpeed, MaxSpeed, m_Vel.x, -Accel);
-		else if(Dir > 0)
-			m_Vel.x = SaturatedAdd(-MaxSpeed, MaxSpeed, m_Vel.x, Accel);
-		else
-			m_Vel.x *= Friction;
-
-		// Handle wall hook pull if hooked
-		if(m_HookState == HOOK_GRABBED && m_HookedPlayer == -1 && distance(m_HookPos, m_Pos) > 46.0f)
-		{
-			vec2 HookVel = normalize(m_HookPos - m_Pos) * m_Tuning.m_HookDragAccel;
-			if(HookVel.y > 0)
-				HookVel.y *= 0.3f;
-			if((HookVel.x < 0 && Dir < 0) || (HookVel.x > 0 && Dir > 0))
-				HookVel.x *= 0.95f;
-			else
-				HookVel.x *= 0.75f;
-
-			vec2 NewVel = m_Vel + HookVel;
-			float NewVelLength = length(NewVel);
-			if(NewVelLength < m_Tuning.m_HookDragSpeed || NewVelLength < length(m_Vel))
-				m_Vel = NewVel;
-		}
-
-		pCollision->MoveBox(&m_Pos, &m_Vel, vec2(28.0f, 28.0f), vec2(0.0f, 0.0f));
-	}
-};
-
 bool CArgon::IsFreezeTile(int MapIndex) const
 {
-	if(!CollisionIsValid() || MapIndex < 0 || MapIndex >= Collision()->GetWidth() * Collision()->GetHeight())
+	if(!CollisionIsValid())
 		return false;
-
-	int Tile = Collision()->GetTileIndex(MapIndex);
-	int FrontTile = Collision()->GetFrontTileIndex(MapIndex);
-	int Switch = Collision()->GetSwitchType(MapIndex);
-	return (Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE ||
-		FrontTile == TILE_FREEZE || FrontTile == TILE_DFREEZE || FrontTile == TILE_LFREEZE ||
-		Switch == TILE_FREEZE || Switch == TILE_DFREEZE || Switch == TILE_LFREEZE);
+	return ArgonAvoidFreeze::IsHazardTile(Collision(), GameClient()->m_PredictedWorld.Switchers(), 0, MapIndex);
 }
 
 bool CArgon::IsFreezeAt(vec2 Pos) const
 {
 	if(!CollisionIsValid())
 		return false;
-	return IsFreezeTile(Collision()->GetPureMapIndex(Pos));
+	return ArgonAvoidFreeze::IsHazardPos(Collision(), GameClient()->m_PredictedWorld.Switchers(), 0, Pos);
 }
 
 bool CArgon::CheckFreezePath(vec2 From, vec2 To) const
@@ -1411,12 +2152,22 @@ bool CArgon::GetPlayerFreezeState(int ClientId, int *pRemainingTicks, bool *pIns
 
 	const CGameClient::CClientData &ClientData = GameClient()->m_aClients[ClientId];
 	const CCharacterCore &Core = ClientData.m_Predicted;
-	int64_t CurTick = Client()->GameTick(g_Config.m_ClDummy);
+	int LocalDummyIdx = -1;
+	for(int d = 0; d < NUM_DUMMIES; ++d)
+	{
+		if(GameClient()->m_aLocalIds[d] == ClientId)
+		{
+			LocalDummyIdx = d;
+			break;
+		}
+	}
+	const bool UsePredTick = (LocalDummyIdx >= 0 && LocalDummyIdx == g_Config.m_ClDummy && GameClient()->Predict());
+	const int64_t CurTick = UsePredTick ? Client()->PredGameTick(g_Config.m_ClDummy) : Client()->GameTick(g_Config.m_ClDummy);
 
-	int FreezeEnd = ClientData.m_FreezeEnd;
-	if(FreezeEnd == 0 && Core.m_FreezeEnd != 0)
+	int FreezeEnd = UsePredTick ? Core.m_FreezeEnd : ClientData.m_FreezeEnd;
+	if(FreezeEnd == 0 && !UsePredTick && Core.m_FreezeEnd != 0)
 		FreezeEnd = Core.m_FreezeEnd;
-	if(FreezeEnd == 0 && GameClient()->m_Snap.m_aCharacters[ClientId].m_HasExtendedData)
+	if(FreezeEnd == 0 && !UsePredTick && GameClient()->m_Snap.m_aCharacters[ClientId].m_HasExtendedData)
 		FreezeEnd = GameClient()->m_Snap.m_aCharacters[ClientId].m_ExtendedData.m_FreezeEnd;
 
 	bool InTile = IsFreezeAt(Core.m_Pos) || Core.m_IsInFreeze;
@@ -1432,7 +2183,7 @@ bool CArgon::GetPlayerFreezeState(int ClientId, int *pRemainingTicks, bool *pIns
 	{
 		Remaining = std::max(0, (int)(FreezeEnd - CurTick));
 	}
-	else if(Core.m_FreezeStart > 0 && (CurTick >= Core.m_FreezeStart && CurTick - Core.m_FreezeStart < 150))
+	else if(!GameClient()->m_Snap.m_aCharacters[ClientId].m_HasExtendedData && Core.m_FreezeStart > 0 && (CurTick >= Core.m_FreezeStart && CurTick - Core.m_FreezeStart < 150))
 	{
 		Remaining = std::max(0, 150 - (int)(CurTick - Core.m_FreezeStart));
 	}
@@ -1468,7 +2219,7 @@ int CArgon::GetFriendBlockingPlayer(int TargetCid, int Slot, int ClientId, int G
 			continue;
 
 		bool IsFriend = GameClient()->m_aClients[f].m_Friend ||
-			(LocalTeam > 0 && GameClient()->m_Teams.SameTeam(GuardClientId, f));
+				(LocalTeam > 0 && GameClient()->m_Teams.SameTeam(GuardClientId, f));
 
 		if(!IsFriend)
 			continue;
@@ -1488,37 +2239,36 @@ int CArgon::GetFriendBlockingPlayer(int TargetCid, int Slot, int ClientId, int G
 	return -1;
 }
 
+int CArgon::SimulatePathEx(
+	const CCharacterCore &StartCore,
+	int FirstDir, int FirstJump, int SecondJump, int FirstHook,
+	int ContDir, int HoldFirstDirTicks,
+	int MaxTicks,
+	bool HasEnemyPuller,
+	vec2 EnemyPullerPos,
+	vec2 *pOutHitPos) const
+{
+	if(!CollisionIsValid())
+		return -1;
+	return ArgonAvoidFreeze::SimulatePathEx(
+		const_cast<CCollision *>(Collision()),
+		&GameClient()->m_Teams,
+		GameClient()->m_PredictedWorld.Switchers(),
+		StartCore,
+		FirstDir, FirstJump, SecondJump, FirstHook,
+		ContDir, HoldFirstDirTicks, MaxTicks,
+		HasEnemyPuller, EnemyPullerPos,
+		GameClient()->m_GameInfo.m_NoWeakHookAndBounce,
+		pOutHitPos);
+}
+
 int CArgon::SimulatePath(
 	const CCharacterCore &StartCore,
 	int FirstDir, int FirstJump, int FirstHook,
 	int ContDir, int ContJump,
 	int MaxTicks) const
 {
-	if(!CollisionIsValid())
-		return -1;
-
-	SSimTee Sim;
-	Sim.m_Pos = StartCore.m_Pos;
-	Sim.m_Vel = StartCore.m_Vel;
-	Sim.m_Jumped = StartCore.m_Jumped;
-	Sim.m_Jumps = StartCore.m_Jumps;
-	Sim.m_HookState = StartCore.m_HookState;
-	Sim.m_HookPos = StartCore.m_HookPos;
-	Sim.m_HookedPlayer = StartCore.HookedPlayer();
-	Sim.m_Tuning = StartCore.m_Tuning;
-
-	for(int t = 1; t <= MaxTicks; ++t)
-	{
-		vec2 PrevPos = Sim.m_Pos;
-		int CurDir = (t == 1) ? FirstDir : ContDir;
-		int CurJump = (t == 1) ? FirstJump : ContJump;
-
-		Sim.Step(Collision(), CurDir, CurJump);
-
-		if(CheckFreezePath(PrevPos, Sim.m_Pos))
-			return t;
-	}
-	return -1;
+	return SimulatePathEx(StartCore, FirstDir, FirstJump, ContJump, FirstHook, ContDir, 1, MaxTicks, false, vec2(0.0f, 0.0f), nullptr);
 }
 
 bool CArgon::HazardWithinPx(vec2 Pos, int Direction, float DistancePx) const
@@ -1591,294 +2341,247 @@ vec2 CArgon::PredictIntercept(vec2 Origin, vec2 TargetPos, vec2 TargetVel, float
 	return PredPos;
 }
 
-void CArgon::ApplyAvoidFreeze(const CCharacterCore &LocalChar, CNetObj_PlayerInput *pInput, bool CheckStartIgnore)
+bool CArgon::TryFreezeWallMovement(const CCharacterCore &StartCore, CNetObj_PlayerInput &Input, vec2 DangerHitPos, int LookaheadTicks) const
 {
+	if(!CollisionIsValid())
+		return false;
+	return ArgonAvoidFreeze::TryFreezeWallMovement(
+		const_cast<CCollision *>(Collision()),
+		&GameClient()->m_Teams,
+		GameClient()->m_PredictedWorld.Switchers(),
+		StartCore,
+		Input,
+		DangerHitPos,
+		LookaheadTicks,
+		GameClient()->m_GameInfo.m_NoWeakHookAndBounce);
+}
+
+void CArgon::ApplyAvoidFreeze(
+	const CCharacterCore &LocalChar,
+	CNetObj_PlayerInput *pInput,
+	bool CheckStartIgnore,
+	int DummyIndex,
+	bool InBlockCombat,
+	bool HasEnemyPuller,
+	vec2 EnemyPullerPos,
+	bool *pOutUnavoidable)
+{
+	if(pOutUnavoidable)
+		*pOutUnavoidable = false;
 	if(!CollisionIsValid())
 		return;
 
-	// If player is ALREADY frozen or deep frozen, don't restrict movement
-	if(LocalChar.m_FreezeStart > 0 || LocalChar.m_IsInFreeze || LocalChar.m_DeepFrozen || IsFreezeAt(LocalChar.m_Pos))
-		return;
+	SAvoidFreezeConfig Cfg;
+	Cfg.m_LookaheadTicks = std::clamp(g_Config.m_ClArgonAvoidFreezeTicks, 12, 32);
+	Cfg.m_AllowJump = !CheckStartIgnore || (g_Config.m_ClArgonAvoidFreezeJump != 0);
+	Cfg.m_AllowHook = (g_Config.m_ClArgonAvoidFreezeHook != 0);
+	Cfg.m_CheckStartIgnore = CheckStartIgnore;
+	Cfg.m_StartIgnore = (g_Config.m_ClArgonAvoidFreezeStartIgnore != 0);
+	Cfg.m_StartDist = std::clamp(g_Config.m_ClArgonAvoidFreezeStartDist, 1, 20);
+	Cfg.m_InBlockCombat = InBlockCombat;
+	Cfg.m_HasEnemyPuller = HasEnemyPuller;
+	Cfg.m_EnemyPullerPos = EnemyPullerPos;
+	Cfg.m_NoWeakHookAndBounce = GameClient()->m_GameInfo.m_NoWeakHookAndBounce;
+	Cfg.m_PredTick = Client()->PredGameTick(DummyIndex);
+	Cfg.m_LocalCid = GameClient()->m_aLocalIds[DummyIndex];
 
-	// If player is performing a self-unfreeze aled, allow them to fly through without turning around
-	if(CheckStartIgnore && (m_aSelfUnfreezing[0] || m_aSelfUnfreezing[1] || m_aSelfUnfreezeFiring[0] > 0 || m_aSelfUnfreezeFiring[1] > 0))
-		return;
+	const bool SelfUnfreezeActive = CheckStartIgnore &&
+		(m_aSelfUnfreezeFiring[DummyIndex] > 0 || m_aSelfUnfreezeFiredThisTick[DummyIndex] || m_aSelfUnfreezing[DummyIndex]);
 
-	// Ignore Avoid Freeze within start distance of speedrun start blocks (TILE_START = 33)
-	if(CheckStartIgnore && g_Config.m_ClArgonAvoidFreezeStartIgnore)
-	{
-		const int DistTiles = std::clamp(g_Config.m_ClArgonAvoidFreezeStartDist, 1, 20);
-		const int CenterX = (int)std::round(LocalChar.m_Pos.x / 32.0f);
-		const int CenterY = (int)std::round(LocalChar.m_Pos.y / 32.0f);
-		const int MapW = Collision()->GetWidth();
-		const int MapH = Collision()->GetHeight();
-
-		bool NearStartTile = false;
-		for(int dy = -DistTiles; dy <= DistTiles && !NearStartTile; ++dy)
-		{
-			for(int dx = -DistTiles; dx <= DistTiles && !NearStartTile; ++dx)
-			{
-				int tx = CenterX + dx;
-				int ty = CenterY + dy;
-				if(tx >= 0 && tx < MapW && ty >= 0 && ty < MapH)
-				{
-					int Index = ty * MapW + tx;
-					if(Collision()->GetTileIndex(Index) == TILE_START || Collision()->GetFrontTileIndex(Index) == TILE_START)
-					{
-						NearStartTile = true;
-						break;
-					}
-				}
-			}
-		}
-
-		if(NearStartTile)
-			return;
-	}
-
-	constexpr int LookaheadTicks = 24;
-
-	// Check if current user input is in danger of freezing within 24 ticks
-	int DangerTick = SimulatePath(LocalChar, pInput->m_Direction, pInput->m_Jump, pInput->m_Hook, pInput->m_Direction, 0, LookaheadTicks);
-	if(DangerTick == -1)
-	{
-		// Current trajectory is completely safe
-		return;
-	}
-
-	// Freeze danger detected!
-	// For human player (CheckStartIgnore == true), can they take 1 step and then stop before freeze?
-	bool CanTakeOneMoreStep = false;
-	if(CheckStartIgnore && DangerTick > 1)
-	{
-		// Test passive stopping starting next tick
-		int StopTick = SimulatePath(LocalChar, pInput->m_Direction, pInput->m_Jump, pInput->m_Hook, 0, 0, LookaheadTicks);
-		if(StopTick == -1)
-		{
-			CanTakeOneMoreStep = true;
-		}
-		else if(pInput->m_Direction != 0)
-		{
-			// Test active counter-brake starting next tick
-			int BrakeTick = SimulatePath(LocalChar, pInput->m_Direction, pInput->m_Jump, pInput->m_Hook, -pInput->m_Direction, 0, LookaheadTicks);
-			if(BrakeTick == -1)
-			{
-				CanTakeOneMoreStep = true;
-			}
-		}
-	}
-
-	if(CanTakeOneMoreStep)
-	{
-		// Safe to take this step; player approaches right up to the edge!
-		return;
-	}
-
-	// Player/Dummy CANNOT take this step in pInput->m_Direction.
-	// We must prevent entering freeze!
-	// 1. Check passive stop (Dir = 0, Jump = 0)
-	if(SimulatePath(LocalChar, 0, 0, pInput->m_Hook, 0, 0, LookaheadTicks) == -1)
-	{
-		pInput->m_Direction = 0;
-		pInput->m_Jump = 0;
-		return;
-	}
-
-	// 2. Check active counter-brake (Dir = BrakeDir, Jump = 0)
-	int BrakeDir = 0;
-	if(pInput->m_Direction != 0)
-		BrakeDir = -pInput->m_Direction;
-	else if(LocalChar.m_Vel.x > 0.5f)
-		BrakeDir = -1;
-	else if(LocalChar.m_Vel.x < -0.5f)
-		BrakeDir = 1;
-
-	if(BrakeDir != 0 && SimulatePath(LocalChar, BrakeDir, 0, pInput->m_Hook, BrakeDir, 0, LookaheadTicks) == -1)
-	{
-		pInput->m_Direction = BrakeDir;
-		pInput->m_Jump = 0;
-		return;
-	}
-
-	// 3. Falling / airborne avoidance: test alternative directions without jumping
-	int aDirCandidates[] = {0, -1, 1};
-	int BestDir = 0;
-	bool FoundSafe = false;
-
-	for(int CandDir : aDirCandidates)
-	{
-		if(SimulatePath(LocalChar, CandDir, 0, pInput->m_Hook, CandDir, 0, LookaheadTicks) == -1)
-		{
-			BestDir = CandDir;
-			FoundSafe = true;
-			break;
-		}
-	}
-
-	if(FoundSafe)
-	{
-		pInput->m_Direction = BestDir;
-		pInput->m_Jump = 0;
-		return;
-	}
-
-	// 4. Test jumping (air jump or ground jump) only if it avoids freeze
-	for(int CandDir : aDirCandidates)
-	{
-		if(SimulatePath(LocalChar, CandDir, 1, pInput->m_Hook, CandDir, 0, LookaheadTicks) == -1)
-		{
-			pInput->m_Direction = CandDir;
-			pInput->m_Jump = 1;
-			return;
-		}
-	}
-
-	// If dummy is assisting (CheckStartIgnore == false), NEVER jump or walk into freeze!
-	if(!CheckStartIgnore)
-	{
-		pInput->m_Direction = 0;
-		pInput->m_Jump = 0;
-		return;
-	}
-
-	// If everything touches freeze eventually, pick the candidate that survives the longest
-	int MaxSurvival = 0;
-	int BestSurvivalDir = 0;
-	int BestSurvivalJump = 0;
-	for(int CandDir : aDirCandidates)
-	{
-		for(int CandJump : {0, 1})
-		{
-			int Surv = SimulatePath(LocalChar, CandDir, CandJump, pInput->m_Hook, CandDir, 0, LookaheadTicks);
-			if(Surv > MaxSurvival)
-			{
-				MaxSurvival = Surv;
-				BestSurvivalDir = CandDir;
-				BestSurvivalJump = CandJump;
-			}
-		}
-	}
-
-	pInput->m_Direction = BestSurvivalDir;
-	pInput->m_Jump = BestSurvivalJump;
+	ArgonAvoidFreeze::ApplyAvoidFreeze(
+		Collision(),
+		&GameClient()->m_Teams,
+		GameClient()->m_PredictedWorld.Switchers(),
+		LocalChar,
+		pInput,
+		Cfg,
+		SelfUnfreezeActive,
+		pOutUnavoidable);
 }
 
 void CArgon::HandleAvoidFreeze(CNetObj_PlayerInput *pInput, int DummyIndex)
 {
-	if(!g_Config.m_ClArgonAvoidFreeze)
-		return;
-
-	if(Client()->State() != IClient::STATE_ONLINE)
-		return;
-
-	if(!CollisionIsValid())
+	if(Client()->State() != IClient::STATE_ONLINE || !CollisionIsValid())
 		return;
 
 	int LocalCid = GameClient()->m_aLocalIds[DummyIndex];
-	if(LocalCid < 0 || LocalCid >= MAX_CLIENTS)
+	if(LocalCid < 0 || LocalCid >= MAX_CLIENTS || !GameClient()->m_Snap.m_aCharacters[LocalCid].m_Active || !GameClient()->m_Snap.m_pLocalCharacter)
+	{
+		m_aAvoidWasAlive[DummyIndex] = false;
+		m_aRespawnTransit[DummyIndex] = true;
 		return;
-
-	if(!GameClient()->m_Snap.m_aCharacters[LocalCid].m_Active || !GameClient()->m_Snap.m_pLocalCharacter)
-		return;
+	}
 
 	const CCharacterCore &LocalChar = GameClient()->m_aClients[LocalCid].m_Predicted;
-	ApplyAvoidFreeze(LocalChar, pInput, true);
+	const int CurTick = Client()->GameTick(DummyIndex);
+
+	// Initialize WB geometry once per map (never re-scans on non-WB maps!)
+	if(!m_aAiPlanner[DummyIndex].IsMapLoadedFor(Collision()))
+	{
+		const char *pMap = Client()->ServerInfo().m_aMap;
+		m_aAiPlanner[DummyIndex].OnMapLoad(Collision(), (pMap && pMap[0]) ? pMap : m_aCurrentMap);
+	}
+
+	const bool HasWb = m_aAiPlanner[DummyIndex].HasWb();
+	const bool InTransit = HasWb && m_aAiPlanner[DummyIndex].IsInTransitZone(LocalChar.m_Pos);
+	const bool InSpawnRoom = HasWb && m_aAiPlanner[DummyIndex].IsInAvoidBox(LocalChar.m_Pos);
+
+	// Detect respawn or teleport back to spawn -> enable Spawn-to-WB transit bypass
+	const bool JustRespawned = !m_aAvoidWasAlive[DummyIndex] ||
+				   (distance(LocalChar.m_Pos, m_aAvoidLastPos[DummyIndex]) > 280.0f && (InTransit || !HasWb));
+	if(JustRespawned || InSpawnRoom)
+	{
+		m_aRespawnTransit[DummyIndex] = true;
+		m_aAvoidSpawnPos[DummyIndex] = LocalChar.m_Pos;
+		m_aAvoidSpawnTick[DummyIndex] = CurTick;
+	}
+	m_aAvoidWasAlive[DummyIndex] = true;
+	m_aAvoidLastPos[DummyIndex] = LocalChar.m_Pos;
+
+	if(!g_Config.m_ClArgonAvoidFreeze && !m_aAvoidFreezeKeyHeld[DummyIndex])
+		return;
+
+	// Account for the reaction on our own tee even when the other end is
+	// frozen, a friend or the dummy. Include the tick the hook first lands.
+	const int PredTick = Client()->PredGameTick(DummyIndex);
+	const bool PlayerHook = LocalChar.m_HookState == HOOK_GRABBED && LocalChar.HookedPlayer() >= 0;
+	const bool Launch = pInput->m_Hook && (LocalChar.m_HookState == HOOK_IDLE || LocalChar.m_HookState == HOOK_FLYING);
+	if((PlayerHook || Launch) && !LocalChar.m_IsInFreeze && !LocalChar.m_DeepFrozen &&
+		LocalChar.m_FreezeEnd >= 0 && LocalChar.m_FreezeEnd <= PredTick &&
+		m_aSelfUnfreezeFiring[DummyIndex] == 0 && !m_aSelfUnfreezeFiredThisTick[DummyIndex] &&
+		!(m_aSelfUnfreezing[DummyIndex] && m_aFireCooldown[DummyIndex] == 0))
+	{
+		auto &World = GameClient()->m_PredictedWorld;
+		CArgonHookAvoid Avoid(Collision(), &GameClient()->m_Teams, LocalCid, GameClient()->m_GameInfo.m_NoWeakHookAndBounce, PredTick);
+		const vec2 Origin = LocalChar.m_HookState == HOOK_FLYING ? LocalChar.m_HookPos : LocalChar.m_Pos;
+		const vec2 Aim = LocalChar.m_HookState == HOOK_FLYING ? LocalChar.m_HookDir : normalize(vec2(pInput->m_TargetX, pInput->m_TargetY));
+		const vec2 End = Origin + Aim * LocalChar.m_Tuning.m_HookLength;
+		// Preserve the predicted world's strong/weak order, including on legacy servers.
+		for(CEntity *pEnt = World.FindFirst(CGameWorld::ENTTYPE_CHARACTER); pEnt; pEnt = pEnt->TypeNext())
+		{
+			const int Id = pEnt->GetId();
+			if(Id < 0 || Id >= MAX_CLIENTS)
+				continue;
+			const CCharacterCore &Other = GameClient()->m_aClients[Id].m_Predicted;
+			if(Id != LocalCid && Id != LocalChar.HookedPlayer() && Other.HookedPlayer() != LocalCid &&
+				distance(Other.m_Pos, LocalChar.m_Pos) > 64.0f &&
+				(!Launch || distance(Other.m_Pos, ClosestPointOnSegment(Origin, End, Other.m_Pos)) > 64.0f))
+				continue;
+			Avoid.Add(Other, Id);
+		}
+		if(Avoid.Adjust(*pInput, std::clamp(g_Config.m_ClArgonAvoidFreezeTicks, 12, 32),
+			   g_Config.m_ClArgonAvoidFreezeJump != 0, World.Switchers()))
+		{
+			m_aRespawnTransit[DummyIndex] = false;
+			return;
+		}
+	}
+
+	if(m_aAiPlanner[DummyIndex].IsCrossingActive())
+		return;
+
+	// Detect active blocking / PvP combat (INCLUDING frozen enemies near us!) & enemy hook puller
+	const int PartnerCid = Client()->DummyConnected() ? GameClient()->m_aLocalIds[!DummyIndex] : -1;
+	const int LocalTeam = GameClient()->m_Teams.Team(LocalCid);
+	bool InBlockCombat = false;
+	bool HasEnemyPuller = false;
+	vec2 EnemyPullerPos(0.0f, 0.0f);
+
+	for(int i = 0; i < MAX_CLIENTS; ++i)
+	{
+		if(i == LocalCid || i == PartnerCid)
+			continue;
+		if(!GameClient()->m_Snap.m_aCharacters[i].m_Active)
+			continue;
+		if(GameClient()->m_aClients[i].m_Team == TEAM_SPECTATORS)
+			continue;
+		if(LocalTeam > 0 && GameClient()->m_Teams.SameTeam(LocalCid, i))
+			continue;
+		if(IsTeamPlayer(i))
+			continue;
+		if(!IsWarPlayer(i) && GameClient()->m_aClients[i].m_Friend)
+			continue;
+
+		const CCharacterCore &En = GameClient()->m_aClients[i].m_Predicted;
+		if(En.m_Solo)
+			continue;
+
+		if(En.HookedPlayer() == LocalCid)
+		{
+			InBlockCombat = true;
+			HasEnemyPuller = true;
+			EnemyPullerPos = En.m_Pos;
+		}
+		if(LocalChar.HookedPlayer() == i)
+		{
+			InBlockCombat = true;
+		}
+		if(!InSpawnRoom && !En.m_DeepFrozen && distance(LocalChar.m_Pos, En.m_Pos) < 300.0f)
+		{
+			InBlockCombat = true;
+		}
+	}
+
+	// End spawn-to-WB transit bypass permanently (until next respawn!) once in WB hall OR fighting outside spawn
+	if(InBlockCombat)
+	{
+		m_aRespawnTransit[DummyIndex] = false;
+	}
+	else if(HasWb)
+	{
+		if(!InTransit)
+			m_aRespawnTransit[DummyIndex] = false;
+	}
+	else
+	{
+		if(distance(LocalChar.m_Pos, m_aAvoidSpawnPos[DummyIndex]) > 260.0f ||
+			(CurTick - m_aAvoidSpawnTick[DummyIndex]) > 150 ||
+			CurTick < m_aAvoidSpawnTick[DummyIndex])
+		{
+			m_aRespawnTransit[DummyIndex] = false;
+		}
+	}
+
+	// Bypass AvoidFreeze ONLY when auto tube-crossing is active/enabled during spawn->WB walk
+	const bool TubeCrossingMode = (g_Config.m_ClArgonBlockTubeCross != 0) || m_aAiPlanner[DummyIndex].IsCrossingActive();
+	if(TubeCrossingMode && m_aRespawnTransit[DummyIndex] && (!HasWb || InTransit))
+		return;
+
+	bool Unavoidable = false;
+	ApplyAvoidFreeze(LocalChar, pInput, true, DummyIndex, InBlockCombat, HasEnemyPuller, EnemyPullerPos, &Unavoidable);
+
+	// If AvoidFreeze could not find a 0-freeze escape and hit fallback, try Self Auto Unfreeze ricochet now on the fallback path
+	if(Unavoidable && (g_Config.m_ClArgonAutoUnfreeze || m_aAutoUnfreezeKeyHeld[DummyIndex]) &&
+		g_Config.m_ClArgonSelfAutoUnfreeze && !m_aSelfUnfreezeKeyHeld[DummyIndex] && !m_aNeedReleaseFire[DummyIndex])
+	{
+		bool HasLaser = LocalChar.m_aWeapons[WEAPON_LASER].m_Got;
+		if(!HasLaser && GameClient()->m_Snap.m_aCharacters[LocalCid].m_Cur.m_Weapon == WEAPON_LASER)
+			HasLaser = true;
+		if(LocalChar.m_LaserHitDisabled)
+			HasLaser = false;
+		TrySelfAutoUnfreeze(LocalChar, pInput, DummyIndex, HasLaser);
+	}
 }
 
 int CArgon::FreezeKindAt(vec2 Pos, int Team) const
 {
-	const CCollision *pCol = Collision();
 	if(!CollisionIsValid())
 		return LU_FREEZE_NONE;
-	int PureIdx = pCol->GetPureMapIndex(Pos);
-	if(PureIdx < 0 || PureIdx >= pCol->GetWidth() * pCol->GetHeight())
-		return LU_FREEZE_NONE;
-	const int G = pCol->GetTileIndex(PureIdx);
-	const int F = pCol->GetFrontTileIndex(PureIdx);
-	int S = 0;
-	if(pCol->SwitchLayer())
-	{
-		S = pCol->GetSwitchType(PureIdx);
-		if(S == TILE_FREEZE || S == TILE_DFREEZE)
-		{
-			const int Num = pCol->GetSwitchNumber(PureIdx);
-			const auto &vSw = GameClient()->m_PredictedWorld.Switchers();
-			const int ClampedTeam = std::clamp(Team, 0, (int)NUM_DDRACE_TEAMS - 1);
-			if(Num > 0 && Num < (int)vSw.size() && !vSw[Num].m_aStatus[ClampedTeam])
-				S = 0;
-		}
-	}
-	if(G == TILE_DFREEZE || F == TILE_DFREEZE || S == TILE_DFREEZE)
-		return LU_FREEZE_DEEP;
-	if(G == TILE_FREEZE || F == TILE_FREEZE || S == TILE_FREEZE)
-		return LU_FREEZE_NORMAL;
-	return LU_FREEZE_NONE;
+	return ArgonAvoidFreeze::FreezeKindAt(Collision(), GameClient()->m_PredictedWorld.Switchers(), Pos, Team);
 }
 
 int CArgon::SweepFreezeKind(vec2 Prev, vec2 Cur, int Team) const
 {
-	const float d = distance(Prev, Cur);
-	const int Steps = (d == 0.0f) ? 1 : (int)(d + 1.0f);
-	int Worst = LU_FREEZE_NONE;
-	for(int i = 0; i < Steps; i++)
-	{
-		const vec2 P = mix(Prev, Cur, (d == 0.0f) ? 0.0f : (float)i / d);
-		const int K = FreezeKindAt(P, Team);
-		if(K == LU_FREEZE_DEEP)
-			return LU_FREEZE_DEEP;
-		if(K == LU_FREEZE_NORMAL)
-			Worst = LU_FREEZE_NORMAL;
-	}
-	return Worst;
+	if(!CollisionIsValid())
+		return LU_FREEZE_NONE;
+	return ArgonAvoidFreeze::SweepFreezeKind(Collision(), GameClient()->m_PredictedWorld.Switchers(), Prev, Cur, Team);
 }
 
 int CArgon::TraceLaserSegments(vec2 Start, vec2 Dir, const CTuningParams &Tune, int MaxSegs, vec2 *pFrom, vec2 *pTo) const
 {
-	if(length(Dir) < 0.001f)
+	if(!CollisionIsValid())
 		return 0;
-	Dir = normalize(Dir);
-	MaxSegs = std::clamp(MaxSegs, 1, (int)MAX_LASER_SEGS);
-	const float BounceCost = (float)Tune.m_LaserBounceCost;
-	const int MaxBounces = std::min((int)Tune.m_LaserBounceNum, MaxSegs - 1);
-	vec2 Pos = Start;
-	float Energy = (float)Tune.m_LaserReach;
-	bool ZeroLast = false;
-	int n = 0;
-	for(int Seg = 0; Seg <= MaxBounces && Energy > 0.0f && n < MaxSegs; ++Seg)
-	{
-		const vec2 To = Pos + Dir * Energy;
-		vec2 Coltile = To, Before = To;
-		int TeleNr = 0;
-		const int Res = Collision()->IntersectLineTeleWeapon(Pos, To, &Coltile, &Before, &TeleNr);
-		pFrom[n] = Pos;
-		pTo[n] = Res ? Before : To;
-		n++;
-		if(!Res || Res == TILE_TELEINWEAPON)
-			break;
-		vec2 TempPos = Before;
-		vec2 TempDir = Dir * 4.0f;
-		int f = 0;
-		if(Res == -1)
-		{
-			f = Collision()->GetTile(round_to_int(Coltile.x), round_to_int(Coltile.y));
-			Collision()->SetCollisionAt(round_to_int(Coltile.x), round_to_int(Coltile.y), TILE_SOLID);
-		}
-		Collision()->MovePoint(&TempPos, &TempDir, 1.0f, nullptr);
-		if(Res == -1)
-		{
-			Collision()->SetCollisionAt(round_to_int(Coltile.x), round_to_int(Coltile.y), f);
-		}
-		const float Dist = distance(Pos, TempPos);
-		if(Dist == 0.0f && ZeroLast)
-			break;
-		ZeroLast = (Dist == 0.0f);
-		Energy -= Dist + BounceCost;
-		Pos = TempPos;
-		if(length(TempDir) < 0.001f)
-			break;
-		Dir = normalize(TempDir);
-	}
-	return n;
+	return ArgonAvoidFreeze::TraceLaserSegments(const_cast<CCollision *>(Collision()), Start, Dir, Tune, MaxSegs, pFrom, pTo);
 }
 
 bool CArgon::LaserBlockedByTees(vec2 A, vec2 B, float MaxLen, int DummyId, int MainId) const
@@ -1914,197 +2617,19 @@ bool CArgon::FindRicochetAngle(
 	vec2 *pOutBounceEnd,
 	vec2 *pOutTargetPos)
 {
-	if(!CollisionIsValid() || vTrajectory.empty() || BounceTick < 1)
+	if(!CollisionIsValid())
 		return false;
-
-	const int TrajLen = (int)vTrajectory.size();
-	MaxBounces = std::clamp(MaxBounces, 1, (int)MAX_LASER_SEGS - 1);
-
-	// Sticks verification: player stays out of freeze for LU_HOLD_TICKS after rescue
-	auto Sticks = [&](int From) -> bool {
-		const int End = std::min(From + LU_HOLD_TICKS, TrajLen - 1);
-		for(int k = From; k <= End; ++k)
-		{
-			if(vFreeze[k] != LU_FREEZE_NONE)
-				return false;
-		}
-		return true;
-	};
-
-	int MaxViableSeg = -1;
-	for(int Seg = 1; Seg <= MaxBounces; ++Seg)
-	{
-		const int ArrivalIdx = Seg * BounceTick - 1;
-		const int Lo = ArrivalIdx - LU_JITTER;
-		const int Hi = ArrivalIdx + LU_JITTER;
-		if(Lo < 1 || Hi >= TrajLen)
-			continue;
-		if(FreezeIdx < 0 || FreezeIdx > Lo)
-			continue;
-		if(!Sticks(ArrivalIdx))
-			continue;
-		MaxViableSeg = Seg;
-	}
-
-	if(MaxViableSeg < 1)
-		return false;
-
-	CTuningParams Tune;
-	Tune.m_LaserReach = (int)LaserReach;
-	Tune.m_LaserBounceCost = (int)LaserBounceCost;
-	Tune.m_LaserBounceNum = MaxBounces;
-
-	auto TraceSelfShot = [&](vec2 Dir, int *pOutHitIdx, float *pOutMiss, vec2 *pWallHit, vec2 *pBounceEnd) -> bool {
-		vec2 aFrom[MAX_LASER_SEGS], aTo[MAX_LASER_SEGS];
-		int NumSegs = TraceLaserSegments(StartPos, Dir, Tune, MaxViableSeg + 1, aFrom, aTo);
-		if(NumSegs < 2)
-			return false;
-
-		for(int Seg = 1; Seg < NumSegs; ++Seg)
-		{
-			const int ArrivalIdx = Seg * BounceTick - 1;
-			const int Lo = ArrivalIdx - LU_JITTER;
-			const int Hi = ArrivalIdx + LU_JITTER;
-			if(Lo < 1 || Hi >= TrajLen)
-				continue;
-			if(FreezeIdx < 0 || FreezeIdx > Lo)
-				continue;
-			if(!Sticks(ArrivalIdx))
-				continue;
-
-			int NumHit = 0;
-			float Worst = 0.0f;
-			float Centre = 1e18f;
-
-			for(int k = Lo; k <= Hi; ++k)
-			{
-				vec2 Hit;
-				if(!closest_point_on_line(aFrom[Seg], aTo[Seg], vTrajectory[k], Hit))
-					continue;
-				const float d = distance(vTrajectory[k], Hit);
-				if(d >= 28.0f)
-					continue;
-				NumHit++;
-				Worst = std::max(Worst, d);
-				if(k == ArrivalIdx)
-					Centre = d;
-			}
-
-			if(NumHit == (Hi - Lo + 1) && Centre <= 16.0f)
-			{
-				*pOutHitIdx = ArrivalIdx;
-				*pOutMiss = Worst;
-				if(pWallHit)
-					*pWallHit = aTo[0];
-				if(pBounceEnd)
-					*pBounceEnd = aTo[Seg];
-				return true;
-			}
-		}
-		return false;
-	};
-
-	// Stage 1: Coarse radial search (LU_COARSE = 256)
-	struct SSeed
-	{
-		vec2 m_Dir;
-		int m_Idx;
-		float m_Miss;
-	};
-	SSeed aSeed[4];
-	int NumSeed = 0;
-
-	float BestMiss = 1e18f;
-	int BestIdx = 1 << 30;
-	vec2 BestDir(0.0f, 0.0f);
-	vec2 BestWallHit(0.0f, 0.0f);
-	vec2 BestBounceEnd(0.0f, 0.0f);
-	bool Found = false;
-
-	const float Step = 2.0f * pi / (float)LU_COARSE;
-	for(int i = 0; i < LU_COARSE; ++i)
-	{
-		const float a = (float)i * Step;
-		const vec2 Dir(std::cos(a), std::sin(a));
-		int HitIdx = 0;
-		float Miss = 0.0f;
-		vec2 WallHit, BounceEnd;
-		if(TraceSelfShot(Dir, &HitIdx, &Miss, &WallHit, &BounceEnd))
-		{
-			if(!Found || HitIdx < BestIdx || (HitIdx == BestIdx && Miss < BestMiss))
-			{
-				Found = true;
-				BestIdx = HitIdx;
-				BestMiss = Miss;
-				BestDir = Dir;
-				BestWallHit = WallHit;
-				BestBounceEnd = BounceEnd;
-			}
-
-			if(NumSeed < 4)
-			{
-				aSeed[NumSeed++] = SSeed{Dir, HitIdx, Miss};
-			}
-		}
-	}
-
-	if(!Found)
-		return false;
-
-	// Stage 2: Sub-degree refinement around top seeds
-	for(int s = 0; s < NumSeed; ++s)
-	{
-		const float Base = std::atan2(aSeed[s].m_Dir.y, aSeed[s].m_Dir.x);
-		for(int i = -32; i <= 32; ++i)
-		{
-			if(i == 0)
-				continue;
-			const float Ang = Base + (float)i * (Step / 16.0f);
-			const vec2 Dir(std::cos(Ang), std::sin(Ang));
-			int HitIdx = 0;
-			float Miss = 0.0f;
-			vec2 WallHit, BounceEnd;
-			if(TraceSelfShot(Dir, &HitIdx, &Miss, &WallHit, &BounceEnd))
-			{
-				if(HitIdx < BestIdx || (HitIdx == BestIdx && Miss < BestMiss))
-				{
-					BestIdx = HitIdx;
-					BestMiss = Miss;
-					BestDir = Dir;
-					BestWallHit = WallHit;
-					BestBounceEnd = BounceEnd;
-				}
-			}
-		}
-	}
-
-	// Stage 3: Packet Quantization verification
-	int Tx = round_to_int(BestDir.x * 500.0f);
-	int Ty = round_to_int(BestDir.y * 500.0f);
-	if(Tx == 0 && Ty == 0)
-		return false;
-
-	vec2 QuantDir = normalize(vec2((float)Tx, (float)Ty));
-	int FinalHitIdx = 0;
-	float FinalMiss = 0.0f;
-	vec2 FinalWallHit, FinalBounceEnd;
-	if(TraceSelfShot(QuantDir, &FinalHitIdx, &FinalMiss, &FinalWallHit, &FinalBounceEnd))
-	{
-		BestWallHit = FinalWallHit;
-		BestBounceEnd = FinalBounceEnd;
-		BestIdx = FinalHitIdx;
-		BestDir = QuantDir;
-	}
-
-	*pOutDir = BestDir;
-	*pOutWallHit = BestWallHit;
-	*pOutBounceEnd = BestBounceEnd;
-	*pOutTargetPos = vTrajectory[std::clamp(BestIdx, 0, TrajLen - 1)];
-	return true;
+	return ArgonAvoidFreeze::FindRicochetAngle(
+		const_cast<CCollision *>(Collision()),
+		StartPos, vTrajectory, vFreeze, FreezeIdx, BounceTick,
+		LaserReach, LaserBounceCost, MaxBounces,
+		pOutDir, pOutWallHit, pOutBounceEnd, pOutTargetPos);
 }
 
 void CArgon::HandleAutoUnfreeze(CNetObj_PlayerInput *pInput, int DummyIndex)
 {
+	m_aSelfUnfreezeFiredThisTick[DummyIndex] = false;
+
 	// 0. Multi-tick firing persistence for self-unfreeze ricochet
 	if(m_aSelfUnfreezeFiring[DummyIndex] > 0)
 	{
@@ -2158,8 +2683,8 @@ void CArgon::HandleAutoUnfreeze(CNetObj_PlayerInput *pInput, int DummyIndex)
 		{
 			const CCharacterCore &LocalChar = GameClient()->m_aClients[LocalCid].m_Predicted;
 			bool LocalInFreeze = (LocalChar.m_FreezeStart > 0 || LocalChar.m_IsInFreeze || LocalChar.m_FreezeEnd > 0 || IsFreezeAt(LocalChar.m_Pos));
-			// Wait until laser bounce window has passed (m_aFireCooldown ticks down from BounceTick+15 to <= 10)
-			if(!LocalInFreeze && m_aFireCooldown[DummyIndex] <= 10 && m_aRestoreWeapon[DummyIndex] >= 0)
+			// Wait until laser bounce window has passed (>= 14 ticks after firing: m_aRestoreTimeout <= 106)
+			if(!LocalInFreeze && m_aRestoreTimeout[DummyIndex] <= 106 && m_aRestoreWeapon[DummyIndex] >= 0)
 			{
 				pInput->m_WantedWeapon = m_aRestoreWeapon[DummyIndex] + 1;
 				GameClient()->m_Controls.m_aInputData[DummyIndex].m_WantedWeapon = m_aRestoreWeapon[DummyIndex] + 1;
@@ -2350,6 +2875,41 @@ void CArgon::HandleAutoUnfreeze(CNetObj_PlayerInput *pInput, int DummyIndex)
 	}
 
 	// 2. Self Auto Unfreeze via Laser & Physics Ricochet (Jumps & Aleds)
+	// When AvoidFreeze is enabled (and manual +argon_self_unfreeze key is NOT held), AvoidFreeze runs first
+	// in HandleAvoidFreeze and calls TrySelfAutoUnfreeze if freeze is unavoidable.
+	if((!g_Config.m_ClArgonAvoidFreeze && !m_aAvoidFreezeKeyHeld[DummyIndex]) || m_aSelfUnfreezeKeyHeld[DummyIndex])
+	{
+		TrySelfAutoUnfreeze(LocalChar, pInput, DummyIndex, HasLaser);
+	}
+	else if(!m_aSelfUnfreezeFiring[DummyIndex] && !m_aSelfUnfreezing[DummyIndex])
+	{
+		m_aSelfUnfreezing[DummyIndex] = false;
+	}
+}
+
+void CArgon::TrySelfAutoUnfreeze(const CCharacterCore &LocalChar, CNetObj_PlayerInput *pInput, int DummyIndex, bool HasLaser)
+{
+	int LocalCid = GameClient()->m_aLocalIds[DummyIndex];
+	if(LocalCid < 0 || LocalCid >= MAX_CLIENTS)
+		return;
+
+	auto SavePrevWeapon = [&]() {
+		if(m_aRestoreWeapon[DummyIndex] < 0)
+		{
+			int PrevW = LocalChar.m_ActiveWeapon;
+			if(PrevW < 0 || PrevW >= NUM_WEAPONS)
+				PrevW = GameClient()->m_Snap.m_aCharacters[LocalCid].m_Cur.m_Weapon;
+			if(PrevW >= 0 && PrevW < NUM_WEAPONS && PrevW != WEAPON_LASER)
+				m_aRestoreWeapon[DummyIndex] = PrevW;
+			else if(GameClient()->m_Controls.m_aInputData[DummyIndex].m_WantedWeapon > 0 &&
+				GameClient()->m_Controls.m_aInputData[DummyIndex].m_WantedWeapon != WEAPON_LASER + 1)
+				m_aRestoreWeapon[DummyIndex] = GameClient()->m_Controls.m_aInputData[DummyIndex].m_WantedWeapon - 1;
+			else
+				m_aRestoreWeapon[DummyIndex] = WEAPON_HAMMER;
+			m_aRestoreTimeout[DummyIndex] = 120;
+		}
+	};
+
 	if((!g_Config.m_ClArgonSelfAutoUnfreeze && !m_aSelfUnfreezeKeyHeld[DummyIndex]) || !HasLaser)
 	{
 		if(!m_aSelfUnfreezeFiring[DummyIndex])
@@ -2358,7 +2918,9 @@ void CArgon::HandleAutoUnfreeze(CNetObj_PlayerInput *pInput, int DummyIndex)
 	}
 
 	// Cannot fire weapon if already frozen
-	if(LocalChar.m_FreezeStart > 0 || LocalChar.m_IsInFreeze || LocalChar.m_DeepFrozen || IsFreezeAt(LocalChar.m_Pos))
+	const int SelfPredTick = Client()->PredGameTick(DummyIndex);
+	if(LocalChar.m_FreezeStart > 0 || LocalChar.m_IsInFreeze || LocalChar.m_DeepFrozen ||
+		LocalChar.m_FreezeEnd < 0 || LocalChar.m_FreezeEnd > SelfPredTick || IsFreezeAt(LocalChar.m_Pos))
 	{
 		if(!m_aSelfUnfreezeFiring[DummyIndex])
 			m_aSelfUnfreezing[DummyIndex] = false;
@@ -2398,12 +2960,25 @@ void CArgon::HandleAutoUnfreeze(CNetObj_PlayerInput *pInput, int DummyIndex)
 	Sim.SetCoreWorld(nullptr, Collision(), nullptr);
 
 	int FreezeTick = -1;
+	int FirstHazardStep = -1;
 	for(int t = 1; t <= PredTicks; ++t)
 	{
 		vec2 PrevPos = Sim.m_Pos;
-		Sim.m_Input.m_Direction = pInput->m_Direction;
-		Sim.m_Input.m_Jump = (t == 1) ? pInput->m_Jump : 0;
-		Sim.m_Input.m_Hook = pInput->m_Hook;
+		if(FreezeTick >= 0)
+		{
+			// Frozen tee loses all movement/jump/hook input and drops hook until unfrozen
+			Sim.m_Input.m_Direction = 0;
+			Sim.m_Input.m_Jump = 0;
+			Sim.m_Input.m_Hook = 0;
+			Sim.m_HookState = HOOK_IDLE;
+			Sim.SetHookedPlayer(-1);
+		}
+		else
+		{
+			Sim.m_Input.m_Direction = pInput->m_Direction;
+			Sim.m_Input.m_Jump = (t == 1) ? pInput->m_Jump : 0;
+			Sim.m_Input.m_Hook = pInput->m_Hook;
+		}
 		if(Sim.m_Input.m_TargetX == 0 && Sim.m_Input.m_TargetY == 0)
 			Sim.m_Input.m_TargetY = -1;
 
@@ -2415,7 +2990,13 @@ void CArgon::HandleAutoUnfreeze(CNetObj_PlayerInput *pInput, int DummyIndex)
 		int Kind = SweepFreezeKind(PrevPos, Sim.m_Pos, Team);
 		vFreeze.push_back(Kind);
 
-		if(FreezeTick < 0 && Kind != LU_FREEZE_NONE)
+		if(FirstHazardStep < 0 && Kind != LU_FREEZE_NONE)
+		{
+			FirstHazardStep = t;
+		}
+		// DDNet HandleTiles checks m_Pos from end of step t on tick t+1 (after m_Core.Tick runs on tick t+1),
+		// so m_FreezeTime becomes active at step t+1 and drops input starting on step t+2.
+		if(FreezeTick < 0 && FirstHazardStep >= 0 && t > FirstHazardStep)
 		{
 			FreezeTick = t;
 		}
@@ -2444,12 +3025,26 @@ void CArgon::HandleAutoUnfreeze(CNetObj_PlayerInput *pInput, int DummyIndex)
 		return;
 	}
 
-	// We found a confirmed dead-center ricochet angle that will unfreeze our tee!
-	m_aSelfUnfreezing[DummyIndex] = true;
-
 	const int ActiveW = LocalChar.m_ActiveWeapon;
 	const int CurW = GameClient()->m_Snap.m_aCharacters[LocalCid].m_Cur.m_Weapon;
 	const bool LaserReady = (ActiveW == WEAPON_LASER || CurW == WEAPON_LASER);
+	const int LaserDelayTicks = (int)std::ceil(pTuning->GetWeaponFireDelay(WEAPON_LASER) * 50.0f) + 1;
+	const int ReloadTicks = std::max(BounceTick + 15, LaserDelayTicks);
+	const int SnapAttackTick = GameClient()->m_Snap.m_aCharacters[LocalCid].m_Cur.m_AttackTick;
+	const int PredTick = Client()->PredGameTick(DummyIndex);
+	const bool ServerLaserReloading = (CurW == WEAPON_LASER) && (SnapAttackTick > 0) && (PredTick >= SnapAttackTick) &&
+		((PredTick - SnapAttackTick) < LaserDelayTicks);
+
+	// Only let SelfAutoUnfreeze suppress AvoidFreeze when the laser can actually fire in time!
+	if(m_aFireCooldown[DummyIndex] > 0 || ServerLaserReloading || (!LaserReady && FreezeTick <= 1))
+	{
+		if(!m_aSelfUnfreezeFiring[DummyIndex])
+			m_aSelfUnfreezing[DummyIndex] = false;
+		return;
+	}
+
+	// We found a confirmed dead-center ricochet angle that will unfreeze our tee!
+	m_aSelfUnfreezing[DummyIndex] = true;
 
 	// Wait until Laser is confirmed in hand before pulling trigger to prevent swinging hammer!
 	if(!LaserReady)
@@ -2460,16 +3055,18 @@ void CArgon::HandleAutoUnfreeze(CNetObj_PlayerInput *pInput, int DummyIndex)
 	// Fire laser ricochet!
 	if(m_aFireCooldown[DummyIndex] == 0)
 	{
-		m_aSelfUnfreezeFiring[DummyIndex] = 2; // Hold fire across 2 ticks to guarantee delivery
+		m_aSelfUnfreezeFiring[DummyIndex] = 0;
+		m_aSelfUnfreezeFiredThisTick[DummyIndex] = true;
 		m_aSelfUnfreezeAim[DummyIndex] = AimDir;
 
 		pInput->m_TargetX = round_to_int(AimDir.x * 500.0f);
 		pInput->m_TargetY = round_to_int(AimDir.y * 500.0f);
 		pInput->m_WantedWeapon = WEAPON_LASER + 1;
 		pInput->m_Fire = (pInput->m_Fire + 1) | 1;
-		m_aNeedReleaseFire[DummyIndex] = false;
+		m_aNeedReleaseFire[DummyIndex] = true;
 
-		m_aFireCooldown[DummyIndex] = BounceTick + 15;
+		m_aFireCooldown[DummyIndex] = ReloadTicks;
+		m_aRestoreTimeout[DummyIndex] = 120;
 
 		m_Visual.m_Active = true;
 		m_Visual.m_Timeout = 30;
@@ -2497,7 +3094,7 @@ bool CArgon::HandleDummyAutoUnfreeze(CNetObj_PlayerInput *pDummyInput, int Dummy
 		m_DummyFireCooldown--;
 	}
 
-	if(!g_Config.m_ClArgonAutoUnfreeze || (!g_Config.m_ClArgonAutoUnfreezeDummy && !m_DummyAssistKeyHeld))
+	if(!g_Config.m_ClArgonAutoUnfreezeDummy && !m_DummyAssistKeyHeld && !m_DummyAssistHookKeyHeld && !m_DummyAssistMoveKeyHeld)
 		return false;
 
 	if(Client()->State() != IClient::STATE_ONLINE)
@@ -2694,7 +3291,8 @@ bool CArgon::HandleDummyAutoUnfreeze(CNetObj_PlayerInput *pDummyInput, int Dummy
 			const float BaseAngle = (float)BestFanIdx * FanStep;
 			for(int k = -7; k <= 7; ++k)
 			{
-				if(k == 0) continue;
+				if(k == 0)
+					continue;
 				const float RefAng = BaseAngle + (float)k * (0.05f * pi / 180.0f);
 				const vec2 RefDir(std::cos(RefAng), std::sin(RefAng));
 				vec2 rFrom[MAX_LASER_SEGS], rTo[MAX_LASER_SEGS];
@@ -2860,25 +3458,33 @@ bool CArgon::HandleDummyAutoUnfreeze(CNetObj_PlayerInput *pDummyInput, int Dummy
 			}
 		}
 
-		// Evaluate each candidate in parallel using SSimTee physics simulation
+		// Evaluate each candidate using CCharacterCore engine physics simulation
 		for(auto &Cand : vBranches)
 		{
-			SSimTee Sim;
-			Sim.m_Pos = DummyChar.m_Pos;
-			Sim.m_Vel = DummyChar.m_Vel;
-			Sim.m_Jumped = DummyChar.m_Jumped;
-			Sim.m_Jumps = DummyChar.m_Jumps;
-			Sim.m_HookState = Cand.m_Hook ? HOOK_GRABBED : DummyChar.m_HookState;
-			Sim.m_HookPos = Cand.m_Hook ? Cand.m_HookPos : DummyChar.m_HookPos;
-			Sim.m_HookedPlayer = -1;
-			Sim.m_Tuning = DummyChar.m_Tuning;
+			CWorldCore StepWorld;
+			CCharacterCore Sim = DummyChar;
+			Sim.m_Id = DummyCid;
+			Sim.SetCoreWorld(&StepWorld, Collision(), &GameClient()->m_Teams);
+			if(Cand.m_Hook)
+			{
+				Sim.m_HookState = HOOK_GRABBED;
+				Sim.m_HookPos = Cand.m_HookPos;
+				Sim.SetHookedPlayer(-1);
+			}
 
 			bool Danger = false;
 			const int SimTicks = 16;
 			for(int t = 0; t < SimTicks; ++t)
 			{
 				vec2 Prev = Sim.m_Pos;
-				Sim.Step(Collision(), Cand.m_Dir, (t == 0) ? Cand.m_Jump : 0);
+				Sim.m_Input = {};
+				Sim.m_Input.m_Direction = Cand.m_Dir;
+				Sim.m_Input.m_Jump = (t == 0) ? Cand.m_Jump : 0;
+				Sim.m_Input.m_Hook = Cand.m_Hook ? 1 : 0;
+				Sim.m_Input.m_TargetY = -100;
+				Sim.Tick(true, false);
+				Sim.Move();
+				Sim.Quantize();
 				if(IsFreezeAt(Sim.m_Pos) || CheckFreezePath(Prev, Sim.m_Pos))
 				{
 					Danger = true;
@@ -3147,6 +3753,45 @@ bool CArgon::HandleDummyEvasion(CNetObj_PlayerInput *pDummyInput, int DummyIndex
 	return false;
 }
 
+namespace
+{
+	bool ApplyCoopAledPlan(
+		const ArgonAvoidFreeze::SCoopAledPlan &Plan,
+		CNetObj_PlayerInput *pInput,
+		int *pCooldown,
+		bool *pNeedRelease)
+	{
+		switch(Plan.m_Action)
+		{
+		case ArgonAvoidFreeze::COOP_ALED_HAMMER_NOW:
+			pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
+			pInput->m_TargetX = Plan.m_TargetX;
+			pInput->m_TargetY = Plan.m_TargetY;
+			pInput->m_Fire = (pInput->m_Fire + ((pInput->m_Fire & 1) ? 2 : 1)) & INPUT_STATE_MASK;
+			if(pCooldown)
+				*pCooldown = 10;
+			if(pNeedRelease)
+				*pNeedRelease = true;
+			return true;
+		case ArgonAvoidFreeze::COOP_ALED_REPOSITION_FOR_HAMMER:
+			pInput->m_Direction = Plan.m_Direction;
+			if(Plan.m_Jump)
+				pInput->m_Jump = 1;
+			return true;
+		case ArgonAvoidFreeze::COOP_ALED_HOOK_RESCUE:
+			pInput->m_TargetX = Plan.m_TargetX;
+			pInput->m_TargetY = Plan.m_TargetY;
+			pInput->m_Hook = Plan.m_Hook;
+			pInput->m_Direction = Plan.m_Direction;
+			if(Plan.m_Jump)
+				pInput->m_Jump = 1;
+			return true;
+		default:
+			return false;
+		}
+	}
+}
+
 bool CArgon::HandleMainAutoAled(CNetObj_PlayerInput *pInput, int DummyIndex)
 {
 	if(m_aAutoAledNeedRelease[DummyIndex])
@@ -3178,53 +3823,37 @@ bool CArgon::HandleMainAutoAled(CNetObj_PlayerInput *pInput, int DummyIndex)
 
 	if(LocalChar.m_FreezeStart > 0 || LocalChar.m_IsInFreeze || LocalChar.m_DeepFrozen || IsFreezeAt(LocalChar.m_Pos))
 		return false;
-	if(LocalChar.m_HammerHitDisabled)
+
+	const float Dist = distance(LocalChar.m_Pos, PartnerChar.m_Pos);
+	if(Dist > 380.0f || PartnerChar.m_DeepFrozen)
 		return false;
 
-	float Dist = distance(LocalChar.m_Pos, PartnerChar.m_Pos);
-	if(Dist > 68.0f)
+	const bool PartnerInFreeze = (PartnerChar.m_FreezeStart > 0 || PartnerChar.m_IsInFreeze || IsFreezeAt(PartnerChar.m_Pos));
+	const bool AllowHookRescue = (DummyIndex == 1 || m_aAutoAledKeyHeld[DummyIndex]);
+	if(!AllowHookRescue && Dist > 120.0f)
 		return false;
 
-	if(PartnerChar.m_DeepFrozen)
-		return false;
-
-	bool PartnerInFreeze = (PartnerChar.m_FreezeStart > 0 || PartnerChar.m_IsInFreeze || IsFreezeAt(PartnerChar.m_Pos));
-	bool PartnerNearFreezeLine = false;
-
-	if(!PartnerInFreeze)
+	ArgonAvoidFreeze::SCoopAledPlan Plan;
+	if(!ArgonAvoidFreeze::PlanCoopAledRescue(
+		   Collision(),
+		   &GameClient()->m_Teams,
+		   GameClient()->m_PredictedWorld.Switchers(),
+		   LocalChar,
+		   PartnerChar,
+		   PartnerInFreeze,
+		   m_aAutoAledKeyHeld[DummyIndex],
+		   AllowHookRescue,
+		   m_aAutoAledCooldown[DummyIndex],
+		   g_Config.m_SvNoWeakHook != 0,
+		   &Plan))
 	{
-		vec2 FuturePos = PartnerChar.m_Pos + PartnerChar.m_Vel * 1.5f;
-		if(IsFreezeAt(FuturePos) || CheckFreezePath(PartnerChar.m_Pos, FuturePos))
-		{
-			PartnerNearFreezeLine = true;
-		}
-		else if(PartnerChar.m_Vel.y >= 0.0f)
-		{
-			vec2 DownCheck = PartnerChar.m_Pos + vec2(0.0f, 26.0f);
-			if(IsFreezeAt(DownCheck) || CheckFreezePath(PartnerChar.m_Pos, DownCheck))
-			{
-				PartnerNearFreezeLine = true;
-			}
-		}
+		return false;
 	}
 
-	bool ShouldAled = PartnerInFreeze || PartnerNearFreezeLine || m_aAutoAledKeyHeld[DummyIndex];
-	if(!ShouldAled)
+	if(!ApplyCoopAledPlan(Plan, pInput, &m_aAutoAledCooldown[DummyIndex], &m_aAutoAledNeedRelease[DummyIndex]))
 		return false;
-
-	if(m_aAutoAledCooldown[DummyIndex] > 0)
-		return false;
-
-	vec2 AimDir = normalize(PartnerChar.m_Pos - LocalChar.m_Pos + vec2(0.0f, -14.0f));
-
-	pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-	GameClient()->m_Controls.m_aInputData[DummyIndex].m_WantedWeapon = WEAPON_HAMMER + 1;
-	pInput->m_TargetX = round_to_int(AimDir.x * 200.0f);
-	pInput->m_TargetY = round_to_int(AimDir.y * 200.0f);
-	pInput->m_Fire = (pInput->m_Fire + 1) | 1;
-
-	m_aAutoAledCooldown[DummyIndex] = 10;
-	m_aAutoAledNeedRelease[DummyIndex] = true;
+	if(Plan.m_Action == ArgonAvoidFreeze::COOP_ALED_HAMMER_NOW)
+		GameClient()->m_Controls.m_aInputData[DummyIndex].m_WantedWeapon = WEAPON_HAMMER + 1;
 	return true;
 }
 
@@ -3263,80 +3892,32 @@ bool CArgon::HandleDummyAutoAled(CNetObj_PlayerInput *pDummyInput, int DummyInde
 	if(MainChar.m_DeepFrozen)
 		return false;
 
-	float Dist = distance(DummyChar.m_Pos, MainChar.m_Pos);
+	const float Dist = distance(DummyChar.m_Pos, MainChar.m_Pos);
 	if(Dist > 380.0f)
 		return false;
 
-	bool MainInFreeze = (MainChar.m_FreezeStart > 0 || MainChar.m_IsInFreeze || IsFreezeAt(MainChar.m_Pos));
-	bool MainNearFreezeLine = false;
-
-	if(!MainInFreeze)
+	const bool MainInFreeze = (MainChar.m_FreezeStart > 0 || MainChar.m_IsInFreeze || IsFreezeAt(MainChar.m_Pos));
+	ArgonAvoidFreeze::SCoopAledPlan Plan;
+	if(!ArgonAvoidFreeze::PlanCoopAledRescue(
+		   Collision(),
+		   &GameClient()->m_Teams,
+		   GameClient()->m_PredictedWorld.Switchers(),
+		   DummyChar,
+		   MainChar,
+		   MainInFreeze,
+		   m_aAutoAledKeyHeld[DummyIndex],
+		   true,
+		   m_DummyAutoAledCooldown,
+		   g_Config.m_SvNoWeakHook != 0,
+		   &Plan))
 	{
-		vec2 FuturePos = MainChar.m_Pos + MainChar.m_Vel * 1.5f;
-		if(IsFreezeAt(FuturePos) || CheckFreezePath(MainChar.m_Pos, FuturePos))
-		{
-			MainNearFreezeLine = true;
-		}
-		else if(MainChar.m_Vel.y >= 0.0f)
-		{
-			vec2 DownCheck = MainChar.m_Pos + vec2(0.0f, 26.0f);
-			if(IsFreezeAt(DownCheck) || CheckFreezePath(MainChar.m_Pos, DownCheck))
-			{
-				MainNearFreezeLine = true;
-			}
-		}
-	}
-
-	bool ShouldAled = MainInFreeze || MainNearFreezeLine || m_aAutoAledKeyHeld[DummyIndex];
-	if(!ShouldAled)
 		return false;
-
-	// 1. Close-range Hammer Rescue (< 68 px)
-	if(Dist <= 68.0f && !DummyChar.m_HammerHitDisabled)
-	{
-		if(m_DummyAutoAledCooldown <= 0)
-		{
-			vec2 AimDir = normalize(MainChar.m_Pos - DummyChar.m_Pos + vec2(0.0f, -14.0f));
-
-			pDummyInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-			pDummyInput->m_TargetX = round_to_int(AimDir.x * 200.0f);
-			pDummyInput->m_TargetY = round_to_int(AimDir.y * 200.0f);
-			pDummyInput->m_Fire = (pDummyInput->m_Fire + 1) | 1;
-
-			m_DummyAutoAledCooldown = 10;
-			m_DummyAutoAledNeedRelease = true;
-			return true;
-		}
 	}
 
-	// 2. Long-range Hook Rescue (DDNet-AI inspired rope-save up to 380 px)
-	if(Dist > 68.0f && Dist <= 380.0f)
-	{
-		bool CanHookTeammate = (Collision()->IntersectLine(DummyChar.m_Pos, MainChar.m_Pos, nullptr, nullptr) == 0) &&
-			!CheckFreezePath(DummyChar.m_Pos, MainChar.m_Pos);
-
-		if(CanHookTeammate)
-		{
-			vec2 Intercept = PredictIntercept(DummyChar.m_Pos, MainChar.m_Pos, MainChar.m_Vel, 60.0f);
-			vec2 AimDir = normalize(Intercept - DummyChar.m_Pos);
-
-			pDummyInput->m_TargetX = round_to_int(AimDir.x * 200.0f);
-			pDummyInput->m_TargetY = round_to_int(AimDir.y * 200.0f);
-			pDummyInput->m_Hook = 1;
-
-			// Step away from freeze to drag teammate to safe ground
-			vec2 AwayFromHazard = DummyChar.m_Pos - MainChar.m_Pos;
-			if(AwayFromHazard.x > 8.0f && !HazardWithinPx(DummyChar.m_Pos, 1, 48.0f))
-				pDummyInput->m_Direction = 1;
-			else if(AwayFromHazard.x < -8.0f && !HazardWithinPx(DummyChar.m_Pos, -1, 48.0f))
-				pDummyInput->m_Direction = -1;
-
-			ApplyAvoidFreeze(DummyChar, pDummyInput, false);
-			return true;
-		}
-	}
-
-	return false;
+	if(!ApplyCoopAledPlan(Plan, pDummyInput, &m_DummyAutoAledCooldown, &m_DummyAutoAledNeedRelease))
+		return false;
+	ApplyAvoidFreeze(DummyChar, pDummyInput, false);
+	return true;
 }
 
 void CArgon::HandleRocketSave(CNetObj_PlayerInput *pInput, int DummyIndex)
@@ -3379,7 +3960,7 @@ void CArgon::HandleRocketSave(CNetObj_PlayerInput *pInput, int DummyIndex)
 
 	// Check if player has grenade launcher
 	bool HasGrenade = LocalChar.m_aWeapons[WEAPON_GRENADE].m_Got ||
-		(GameClient()->m_Snap.m_aCharacters[LocalCid].m_Cur.m_Weapon == WEAPON_GRENADE);
+			  (GameClient()->m_Snap.m_aCharacters[LocalCid].m_Cur.m_Weapon == WEAPON_GRENADE);
 	if(!HasGrenade || LocalChar.m_GrenadeHitDisabled)
 		return;
 
@@ -3518,7 +4099,7 @@ bool CArgon::HandleDummyRocketSave(CNetObj_PlayerInput *pDummyInput, int DummyIn
 		return false;
 
 	bool DummyHasGrenade = DummyChar.m_aWeapons[WEAPON_GRENADE].m_Got ||
-		(GameClient()->m_Snap.m_aCharacters[DummyCid].m_Cur.m_Weapon == WEAPON_GRENADE);
+			       (GameClient()->m_Snap.m_aCharacters[DummyCid].m_Cur.m_Weapon == WEAPON_GRENADE);
 	if(!DummyHasGrenade || DummyChar.m_GrenadeHitDisabled)
 		return false;
 
@@ -3812,11 +4393,26 @@ void CArgon::HandleAimbot(CNetObj_PlayerInput *pInput, int DummyIndex)
 		{
 			switch(Weapon)
 			{
-			case WEAPON_HAMMER: if(g_Config.m_ClArgonAimbotHammerSilent != 0) IsSilent = true; break;
-			case WEAPON_GUN: if(g_Config.m_ClArgonAimbotGunSilent != 0) IsSilent = true; break;
-			case WEAPON_SHOTGUN: if(g_Config.m_ClArgonAimbotShotgunSilent != 0) IsSilent = true; break;
-			case WEAPON_GRENADE: if(g_Config.m_ClArgonAimbotGrenadeSilent != 0) IsSilent = true; break;
-			case WEAPON_LASER: if(g_Config.m_ClArgonAimbotLaserSilent != 0) IsSilent = true; break;
+			case WEAPON_HAMMER:
+				if(g_Config.m_ClArgonAimbotHammerSilent != 0)
+					IsSilent = true;
+				break;
+			case WEAPON_GUN:
+				if(g_Config.m_ClArgonAimbotGunSilent != 0)
+					IsSilent = true;
+				break;
+			case WEAPON_SHOTGUN:
+				if(g_Config.m_ClArgonAimbotShotgunSilent != 0)
+					IsSilent = true;
+				break;
+			case WEAPON_GRENADE:
+				if(g_Config.m_ClArgonAimbotGrenadeSilent != 0)
+					IsSilent = true;
+				break;
+			case WEAPON_LASER:
+				if(g_Config.m_ClArgonAimbotLaserSilent != 0)
+					IsSilent = true;
+				break;
 			}
 		}
 
@@ -3895,6 +4491,13 @@ void CArgon::HandleAimbot(CNetObj_PlayerInput *pInput, int DummyIndex)
 
 void CArgon::OnRender()
 {
+	if(m_PendingAutoVote && Client()->State() == IClient::STATE_ONLINE && time_get() >= m_AutoVoteTriggerTime)
+	{
+		m_PendingAutoVote = false;
+		GameClient()->m_Voting.Vote(m_AutoVoteVal);
+		Notify(m_AutoVoteVal < 0 ? "Auto Voted: NO (F4)" : "Auto Voted: YES (F3)", ColorRGBA(0.3f, 0.9f, 0.4f, 1.0f));
+	}
+
 	if(Client()->State() != IClient::STATE_ONLINE && Client()->State() != IClient::STATE_DEMOPLAYBACK)
 		return;
 
@@ -3924,13 +4527,16 @@ void CArgon::OnRender()
 
 	const CScreenRect WorldScreen = Graphics()->GetScreen();
 
+	RenderBlockAssist();
+
 	// 1. Draw Full Square Target Boxes around players
 	if(g_Config.m_ClArgonAimbotTargetBoxes)
 	{
 		int LocalCid = GameClient()->m_aLocalIds[g_Config.m_ClDummy];
 		int LockedCid = m_aAimbotTargetCid[g_Config.m_ClDummy];
 		vec2 LocalPos = (LocalCid >= 0 && LocalCid < MAX_CLIENTS && GameClient()->m_Snap.m_aCharacters[LocalCid].m_Active) ?
-			GameClient()->m_aClients[LocalCid].m_RenderPos : GameClient()->m_Camera.m_Center;
+					GameClient()->m_aClients[LocalCid].m_RenderPos :
+					GameClient()->m_Camera.m_Center;
 
 		// Exact Tee character physical hitbox half-size (28.0f = 56x56 px square tightly fitting the Tee hitbox)
 		const float S = 28.0f;
@@ -3956,7 +4562,7 @@ void CArgon::OnRender()
 
 			// Viewport bounds culling
 			if(Pos.x + S < WorldScreen.m_TopLeft.x || Pos.x - S > WorldScreen.m_BottomRight.x ||
-			   Pos.y + S < WorldScreen.m_TopLeft.y || Pos.y - S > WorldScreen.m_BottomRight.y)
+				Pos.y + S < WorldScreen.m_TopLeft.y || Pos.y - S > WorldScreen.m_BottomRight.y)
 				continue;
 
 			bool HasLoS = (Collision()->IntersectLine(LocalPos, Pos, nullptr, nullptr) == 0);
@@ -4008,16 +4614,19 @@ void CArgon::OnRender()
 				IGraphics::CQuadItem(Left + R, Top, BoxSize - R * 2.0f, Thickness),
 				IGraphics::CQuadItem(Left + R, Bottom - Thickness, BoxSize - R * 2.0f, Thickness),
 				IGraphics::CQuadItem(Left, Top + R, Thickness, BoxSize - R * 2.0f),
-				IGraphics::CQuadItem(Right - Thickness, Top + R, Thickness, BoxSize - R * 2.0f)
-			};
+				IGraphics::CQuadItem(Right - Thickness, Top + R, Thickness, BoxSize - R * 2.0f)};
 			Graphics()->QuadsDrawTL(aBorderQuads, 4);
 
 			// 4 corner arcs connecting the edges smoothly
-			const struct { vec2 m_Center; float m_StartAngle; } aCornerArcs[4] = {
-				{ vec2(Left + R, Top + R), pi },               // Top-Left (180 to 270 deg)
-				{ vec2(Right - R, Top + R), 1.5f * pi },       // Top-Right (270 to 360 deg)
-				{ vec2(Right - R, Bottom - R), 0.0f },         // Bottom-Right (0 to 90 deg)
-				{ vec2(Left + R, Bottom - R), 0.5f * pi }      // Bottom-Left (90 to 180 deg)
+			const struct
+			{
+				vec2 m_Center;
+				float m_StartAngle;
+			} aCornerArcs[4] = {
+				{vec2(Left + R, Top + R), pi}, // Top-Left (180 to 270 deg)
+				{vec2(Right - R, Top + R), 1.5f * pi}, // Top-Right (270 to 360 deg)
+				{vec2(Right - R, Bottom - R), 0.0f}, // Bottom-Right (0 to 90 deg)
+				{vec2(Left + R, Bottom - R), 0.5f * pi} // Bottom-Left (90 to 180 deg)
 			};
 
 			const int Segs = 3;
@@ -4049,8 +4658,7 @@ void CArgon::OnRender()
 				const float CrossThick = std::max(1.2f, Thickness * 0.75f);
 				IGraphics::CQuadItem aCrossQuads[2] = {
 					IGraphics::CQuadItem(Pos.x - CrossLen, Pos.y - CrossThick * 0.5f, CrossLen * 2.0f, CrossThick),
-					IGraphics::CQuadItem(Pos.x - CrossThick * 0.5f, Pos.y - CrossLen, CrossThick, CrossLen * 2.0f)
-				};
+					IGraphics::CQuadItem(Pos.x - CrossThick * 0.5f, Pos.y - CrossLen, CrossThick, CrossLen * 2.0f)};
 				Graphics()->QuadsDrawTL(aCrossQuads, 2);
 			}
 			Graphics()->QuadsEnd();
@@ -4311,10 +4919,14 @@ void CArgon::OnRender()
 
 			int Weapon = GameClient()->m_Snap.m_aCharacters[LocalCid].m_Cur.m_Weapon;
 			bool DrawWep = false;
-			if(Weapon == WEAPON_GUN && g_Config.m_ClArgonWeaponTrajGun) DrawWep = true;
-			if(Weapon == WEAPON_SHOTGUN && g_Config.m_ClArgonWeaponTrajShotgun) DrawWep = true;
-			if(Weapon == WEAPON_GRENADE && g_Config.m_ClArgonWeaponTrajGrenade) DrawWep = true;
-			if(Weapon == WEAPON_LASER && g_Config.m_ClArgonWeaponTrajLaser) DrawWep = true;
+			if(Weapon == WEAPON_GUN && g_Config.m_ClArgonWeaponTrajGun)
+				DrawWep = true;
+			if(Weapon == WEAPON_SHOTGUN && g_Config.m_ClArgonWeaponTrajShotgun)
+				DrawWep = true;
+			if(Weapon == WEAPON_GRENADE && g_Config.m_ClArgonWeaponTrajGrenade)
+				DrawWep = true;
+			if(Weapon == WEAPON_LASER && g_Config.m_ClArgonWeaponTrajLaser)
+				DrawWep = true;
 
 			if(DrawWep)
 			{
@@ -4546,11 +5158,11 @@ void CArgon::OnRender()
 			}
 
 			const ColorRGBA LineColor = (Cid == LocalCid) ?
-				ColorRGBA(0.2f, 0.9f, 0.5f, Opacity) :
-				ColorRGBA(0.9f, 0.3f, 0.3f, Opacity * 0.8f);
+							    ColorRGBA(0.2f, 0.9f, 0.5f, Opacity) :
+							    ColorRGBA(0.9f, 0.3f, 0.3f, Opacity * 0.8f);
 			const bool UseFreezeCol = (Cid == LocalCid) ?
-				g_Config.m_ClArgonPlayerPredFreezeCol :
-				g_Config.m_ClArgonPlayerPredOthersFreezeCol;
+							  g_Config.m_ClArgonPlayerPredFreezeCol :
+							  g_Config.m_ClArgonPlayerPredOthersFreezeCol;
 
 			if(g_Config.m_ClArgonPlayerPredStyle == 0)
 			{
@@ -4586,7 +5198,8 @@ void CArgon::OnRender()
 				for(size_t i = 0; i < Path.size(); i += 2)
 				{
 					ColorRGBA DotColor = (UseFreezeCol && IsFreeze[i]) ?
-						ColorRGBA(0.1f, 0.7f, 1.0f, Opacity) : LineColor;
+								     ColorRGBA(0.1f, 0.7f, 1.0f, Opacity) :
+								     LineColor;
 					Graphics()->SetColor(DotColor);
 					IGraphics::CQuadItem Quad(Path[i].x - 2.0f, Path[i].y - 2.0f, 4.0f, 4.0f);
 					Graphics()->QuadsDrawTL(&Quad, 1);
@@ -4605,7 +5218,7 @@ void CArgon::OnRender()
 
 	// 7. Jet Ride & Hook Ride Visuals
 	if((g_Config.m_ClArgonJetRide && g_Config.m_ClArgonJetRideRenderLine) ||
-	   (g_Config.m_ClArgonHookRide && g_Config.m_ClArgonHookRideRenderLine))
+		(g_Config.m_ClArgonHookRide && g_Config.m_ClArgonHookRideRenderLine))
 	{
 		int LocalCid = GameClient()->m_aLocalIds[g_Config.m_ClDummy];
 		if(LocalCid >= 0 && LocalCid < MAX_CLIENTS && GameClient()->m_Snap.m_aCharacters[LocalCid].m_Active)
@@ -4781,8 +5394,6 @@ void CArgon::OnRender()
 	RenderFreezeVignette();
 	RenderSpeedometer();
 
-
-
 	// 9. Module List Overlay
 	if(g_Config.m_ClArgonModuleList)
 	{
@@ -4792,38 +5403,70 @@ void CArgon::OnRender()
 		Graphics()->MapScreenToSize(ScreenWidth, ScreenHeight);
 
 		std::vector<const char *> vActiveModules;
-		if(g_Config.m_ClArgonAutoUnfreeze) vActiveModules.push_back("Auto Unfreeze");
-		if(g_Config.m_ClArgonAutoAled) vActiveModules.push_back("Auto Aled");
-		if(g_Config.m_ClArgonAvoidFreeze) vActiveModules.push_back("Avoid Freeze");
-		if(g_Config.m_ClArgonRocketSave) vActiveModules.push_back("Rocket Save");
-		if(g_Config.m_ClArgonKillOnFreeze) vActiveModules.push_back("Kill on Freeze");
-		if(g_Config.m_ClArgonSafeWalk) vActiveModules.push_back("Safe Walk");
-		if(g_Config.m_ClArgonMoonWalk) vActiveModules.push_back("Moon Walk");
-		if(g_Config.m_ClArgonQuickStop) vActiveModules.push_back("Quick Stop");
-		if(g_Config.m_ClArgonPixelWalk) vActiveModules.push_back("Pixel Walk");
-		if(g_Config.m_ClArgonAutoJumpSave) vActiveModules.push_back("Auto Jump Save");
-		if(g_Config.m_ClArgonAimbot) vActiveModules.push_back("Master Aimbot");
-		if(g_Config.m_ClArgonAimbotSilent) vActiveModules.push_back("Silent Aim");
-		if(g_Config.m_ClArgonGhostMove) vActiveModules.push_back("Ghost Move");
-		if(g_Config.m_ClArgonHookClosest) vActiveModules.push_back("Hook Closest");
-		if(g_Config.m_ClArgonAutoRehook) vActiveModules.push_back("Auto Rehook");
-		if(g_Config.m_ClArgonBalanceBot) vActiveModules.push_back("Balance Bot");
-		if(g_Config.m_ClArgonDummyBlocker) vActiveModules.push_back("Dummy Blocker");
-		if(g_Config.m_ClArgonDummyFly) vActiveModules.push_back("Dummy Fly");
-		if(g_Config.m_ClArgonJetRide) vActiveModules.push_back("Jet Ride");
-		if(g_Config.m_ClArgonHookRide) vActiveModules.push_back("Hook Ride");
-		if(g_Config.m_ClArgonAntiAfk) vActiveModules.push_back("Anti AFK");
-		if(g_Config.m_ClArgonAutoVote) vActiveModules.push_back("Auto Vote");
-		if(g_Config.m_ClArgonAutoReply) vActiveModules.push_back("Auto Reply");
-		if(g_Config.m_ClArgonEmoteSpam) vActiveModules.push_back("Emote Spam");
-		if(g_Config.m_ClArgonWeaponTraj) vActiveModules.push_back("Weapon Trajectory");
-		if(g_Config.m_ClArgonBulletLine) vActiveModules.push_back("Bullet Line");
-		if(g_Config.m_ClArgonPlayerPred) vActiveModules.push_back("Prediction");
-		if(g_Config.m_ClArgonSoundEsp) vActiveModules.push_back("Sound ESP");
-		if(g_Config.m_ClArgonSpeedometer) vActiveModules.push_back("Speedometer");
-		if(g_Config.m_ClArgonAirJumpRings) vActiveModules.push_back("Air Jump Rings");
-		if(g_Config.m_ClArgonLaserShockwave) vActiveModules.push_back("Laser Shockwaves");
-		if(g_Config.m_ClArgonFreezeVignette) vActiveModules.push_back("Freeze Vignette");
+		if(g_Config.m_ClArgonAutoUnfreeze)
+			vActiveModules.push_back("Auto Unfreeze");
+		if(g_Config.m_ClArgonAutoAled)
+			vActiveModules.push_back("Auto Aled");
+		if(g_Config.m_ClArgonAvoidFreeze)
+			vActiveModules.push_back("Avoid Freeze");
+		if(g_Config.m_ClArgonRocketSave)
+			vActiveModules.push_back("Rocket Save");
+		if(g_Config.m_ClArgonKillOnFreeze)
+			vActiveModules.push_back("Kill on Freeze");
+		if(g_Config.m_ClArgonSafeWalk)
+			vActiveModules.push_back("Safe Walk");
+		if(g_Config.m_ClArgonMoonWalk)
+			vActiveModules.push_back("Moon Walk");
+		if(g_Config.m_ClArgonQuickStop)
+			vActiveModules.push_back("Quick Stop");
+		if(g_Config.m_ClArgonPixelWalk)
+			vActiveModules.push_back("Pixel Walk");
+		if(g_Config.m_ClArgonAutoJumpSave)
+			vActiveModules.push_back("Auto Jump Save");
+		if(g_Config.m_ClArgonAimbot)
+			vActiveModules.push_back("Master Aimbot");
+		if(g_Config.m_ClArgonAimbotSilent)
+			vActiveModules.push_back("Silent Aim");
+		if(g_Config.m_ClArgonGhostMove)
+			vActiveModules.push_back("Ghost Move");
+		if(g_Config.m_ClArgonHookClosest)
+			vActiveModules.push_back("Hook Closest");
+		if(g_Config.m_ClArgonAutoRehook)
+			vActiveModules.push_back("Auto Rehook");
+		if(g_Config.m_ClArgonBalanceBot)
+			vActiveModules.push_back("Balance Bot");
+		if(g_Config.m_ClArgonDummyBlocker)
+			vActiveModules.push_back("Dummy Blocker");
+		if(g_Config.m_ClArgonDummyFly)
+			vActiveModules.push_back("Dummy Fly");
+		if(g_Config.m_ClArgonJetRide)
+			vActiveModules.push_back("Jet Ride");
+		if(g_Config.m_ClArgonHookRide)
+			vActiveModules.push_back("Hook Ride");
+		if(g_Config.m_ClArgonAntiAfk)
+			vActiveModules.push_back("Anti AFK");
+		if(g_Config.m_ClArgonAutoVote)
+			vActiveModules.push_back("Auto Vote");
+		if(g_Config.m_ClArgonAutoReply)
+			vActiveModules.push_back("Auto Reply");
+		if(g_Config.m_ClArgonEmoteSpam)
+			vActiveModules.push_back("Emote Spam");
+		if(g_Config.m_ClArgonWeaponTraj)
+			vActiveModules.push_back("Weapon Trajectory");
+		if(g_Config.m_ClArgonBulletLine)
+			vActiveModules.push_back("Bullet Line");
+		if(g_Config.m_ClArgonPlayerPred)
+			vActiveModules.push_back("Prediction");
+		if(g_Config.m_ClArgonSoundEsp)
+			vActiveModules.push_back("Sound ESP");
+		if(g_Config.m_ClArgonSpeedometer)
+			vActiveModules.push_back("Speedometer");
+		if(g_Config.m_ClArgonAirJumpRings)
+			vActiveModules.push_back("Air Jump Rings");
+		if(g_Config.m_ClArgonLaserShockwave)
+			vActiveModules.push_back("Laser Shockwaves");
+		if(g_Config.m_ClArgonFreezeVignette)
+			vActiveModules.push_back("Freeze Vignette");
 
 		if(!vActiveModules.empty())
 		{
@@ -4885,15 +5528,38 @@ void CArgon::OnMessage(int Msg, void *pRawMsg)
 	{
 		if(g_Config.m_ClArgonAutoVote)
 		{
-			int VoteVal = g_Config.m_ClArgonAutoVoteNo ? -1 : 1;
-			GameClient()->m_Voting.Vote(VoteVal);
-			Notify(g_Config.m_ClArgonAutoVoteNo ? "Auto Voted: NO (F4)" : "Auto Voted: YES (F3)", ColorRGBA(0.3f, 0.9f, 0.4f, 1.0f));
+			const auto *pVote = static_cast<const CNetMsg_Sv_VoteSet *>(pRawMsg);
+			if(pVote->m_Timeout > 0)
+			{
+				int VoteVal = g_Config.m_ClArgonAutoVoteNo ? -1 : 1;
+				if(g_Config.m_ClArgonAutoVoteDelay <= 0)
+				{
+					GameClient()->m_Voting.Vote(VoteVal);
+					Notify(g_Config.m_ClArgonAutoVoteNo ? "Auto Voted: NO (F4)" : "Auto Voted: YES (F3)", ColorRGBA(0.3f, 0.9f, 0.4f, 1.0f));
+				}
+				else
+				{
+					m_PendingAutoVote = true;
+					m_AutoVoteVal = VoteVal;
+					m_AutoVoteTriggerTime = time_get() + (int64_t)g_Config.m_ClArgonAutoVoteDelay * time_freq() / 1000;
+				}
+			}
+			else
+			{
+				m_PendingAutoVote = false;
+			}
 		}
 	}
 }
 
 void CArgon::OnStateChange(int NewState, int OldState)
 {
+	if(NewState == IClient::STATE_OFFLINE)
+	{
+		m_AiNodeBridge.Shutdown();
+		for(auto &State : m_aBridge)
+			State = {};
+	}
 	if(NewState == IClient::STATE_ONLINE)
 	{
 		if(g_Config.m_ClArgonAutoTeam)
@@ -4963,6 +5629,11 @@ void CArgon::OnChatMessage(int ClientId, int Team, const char *pLine, bool Highl
 	}
 }
 
+void CArgon::OnShutdown()
+{
+	m_AiNodeBridge.Shutdown();
+}
+
 void CArgon::HandleInputFeatures(CNetObj_PlayerInput *pInput, int DummyIndex)
 {
 	int ClientId = GameClient()->m_aLocalIds[DummyIndex];
@@ -5007,11 +5678,15 @@ void CArgon::HandleInputFeatures(CNetObj_PlayerInput *pInput, int DummyIndex)
 		}
 	}
 
-	// 3. Safe Walk (Prevent stepping off edges)
-	if(g_Config.m_ClArgonSafeWalk && Char.m_Colliding && pInput->m_Direction != 0)
+	const bool IsGrounded = Collision()->CheckPoint(Char.m_Pos.x + 14.0f, Char.m_Pos.y + 19.0f) ||
+				Collision()->CheckPoint(Char.m_Pos.x - 14.0f, Char.m_Pos.y + 19.0f);
+
+	// 3. Safe Walk (Prevent stepping off edges or into freeze)
+	if(g_Config.m_ClArgonSafeWalk && IsGrounded && pInput->m_Direction != 0)
 	{
-		vec2 ProbePos = Char.m_Pos + vec2(pInput->m_Direction * 24.0f, 32.0f);
-		if(!Collision()->CheckPoint(round_to_int(ProbePos.x), round_to_int(ProbePos.y)))
+		vec2 ProbePos = Char.m_Pos + vec2(pInput->m_Direction * 18.0f, 24.0f);
+		vec2 FrontPos = Char.m_Pos + vec2(pInput->m_Direction * 18.0f, 0.0f);
+		if(!Collision()->CheckPoint(round_to_int(ProbePos.x), round_to_int(ProbePos.y)) || IsFreezeAt(FrontPos) || IsFreezeAt(ProbePos))
 		{
 			pInput->m_Direction = 0;
 		}
@@ -5020,7 +5695,7 @@ void CArgon::HandleInputFeatures(CNetObj_PlayerInput *pInput, int DummyIndex)
 	// 4. Quick Stop (Instant horizontal brake)
 	if(g_Config.m_ClArgonQuickStop && pInput->m_Direction == 0)
 	{
-		if(!g_Config.m_ClArgonQuickStopGroundOnly || Char.m_Colliding)
+		if(!g_Config.m_ClArgonQuickStopGroundOnly || IsGrounded)
 		{
 			if(Char.m_Vel.x > 0.4f)
 				pInput->m_Direction = -1;
@@ -5045,55 +5720,92 @@ void CArgon::HandleInputFeatures(CNetObj_PlayerInput *pInput, int DummyIndex)
 	}
 
 	// 7. Auto Jump Save (Save from falling into freeze)
-	if(g_Config.m_ClArgonAutoJumpSave && Char.m_Vel.y > 1.5f)
+	if(g_Config.m_ClArgonAutoJumpSave && Char.m_Vel.y > 0.5f && !IsGrounded)
 	{
-		vec2 DownPos = Char.m_Pos + vec2(0.0f, 40.0f);
-		if(IsFreezeAt(DownPos) || HazardWithinPx(Char.m_Pos, 0, 48.0f))
+		bool FreezeBelow = false;
+		for(float Dy = 24.0f; Dy <= 72.0f; Dy += 16.0f)
+		{
+			vec2 CheckPos = Char.m_Pos + vec2(Char.m_Vel.x * 2.0f, Dy);
+			if(Collision()->CheckPoint(CheckPos))
+				break;
+			if(IsFreezeAt(CheckPos))
+			{
+				FreezeBelow = true;
+				break;
+			}
+		}
+		if(FreezeBelow)
 		{
 			pInput->m_Jump = 1;
 		}
 	}
 
-	// 8. Ghost Move (Erratic jitter)
+	// 8. Ghost Move (Erratic jitter / oscillation)
 	if(g_Config.m_ClArgonGhostMove)
 	{
 		m_GhostMoveTick++;
 		int Speed = std::clamp(g_Config.m_ClArgonGhostMoveSpeed, 1, 50);
-		if(g_Config.m_ClArgonGhostMoveDir && ((m_GhostMoveTick * Speed / 10) % 3 == 0))
-			pInput->m_Direction = ((m_GhostMoveTick * Speed / 10) % 6 == 0) ? -1 : 1;
-		if(g_Config.m_ClArgonGhostMoveJump && ((m_GhostMoveTick * Speed / 10) % 5 == 0))
-			pInput->m_Jump = 1;
-		if(g_Config.m_ClArgonGhostMoveHook && ((m_GhostMoveTick * Speed / 10) % 7 == 0))
-			pInput->m_Hook = 1;
+		int Period = std::max(2, std::clamp(g_Config.m_ClArgonGhostMoveRadius, 2, 100) / std::max(1, Speed / 5));
+		if(g_Config.m_ClArgonGhostMoveMode == 1)
+		{
+			if(g_Config.m_ClArgonGhostMoveDir)
+				pInput->m_Direction = ((m_GhostMoveTick / Period) & 1) ? 1 : -1;
+			if(g_Config.m_ClArgonGhostMoveJump && (m_GhostMoveTick % (Period * 2) == 0))
+				pInput->m_Jump = 1;
+			if(g_Config.m_ClArgonGhostMoveHook && (m_GhostMoveTick % (Period * 3) == 0))
+				pInput->m_Hook = 1;
+		}
+		else
+		{
+			if(g_Config.m_ClArgonGhostMoveDir && ((m_GhostMoveTick * Speed / 10) % 3 == 0))
+				pInput->m_Direction = ((m_GhostMoveTick * Speed / 10) % 6 == 0) ? -1 : 1;
+			if(g_Config.m_ClArgonGhostMoveJump && ((m_GhostMoveTick * Speed / 10) % 5 == 0))
+				pInput->m_Jump = 1;
+			if(g_Config.m_ClArgonGhostMoveHook && ((m_GhostMoveTick * Speed / 10) % 7 == 0))
+				pInput->m_Hook = 1;
+		}
 	}
 
 	// 9. Hook Closest Player
 	if(g_Config.m_ClArgonHookClosest && !m_aAimbotLocked[DummyIndex])
 	{
-		float ClosestDist = (float)g_Config.m_ClArgonHookClosestRadius;
+		int64_t DelayTicks = (int64_t)g_Config.m_ClArgonHookClosestDelay * time_freq() / 1000;
+		bool DelayReady = (DelayTicks <= 0) || (Now - m_LastHookClosestTime >= DelayTicks) || (Char.m_HookState == HOOK_GRABBED);
+		float ClosestDist = std::min((float)g_Config.m_ClArgonHookClosestRadius, 380.0f);
 		int ClosestCid = -1;
 		for(int i = 0; i < MAX_CLIENTS; ++i)
 		{
 			if(i == ClientId || !GameClient()->m_Snap.m_aCharacters[i].m_Active)
 				continue;
-			if(g_Config.m_ClArgonHookClosestIgnoreFriends && GameClient()->m_aClients[i].m_Friend)
+			if(GameClient()->m_aClients[i].m_Team == TEAM_SPECTATORS)
 				continue;
-			if(g_Config.m_ClArgonHookClosestFilterUnhookable && (GameClient()->m_Snap.m_aCharacters[i].m_Cur.m_HookedPlayer == -2))
+			if(g_Config.m_ClArgonHookClosestIgnoreFriends && (GameClient()->m_aClients[i].m_Friend || IsTeamPlayer(i)))
 				continue;
-			vec2 TargetPos = GameClient()->m_aClients[i].m_RenderPos;
+			const CCharacterCore &TargetChar = GameClient()->m_aClients[i].m_Predicted;
+			if(g_Config.m_ClArgonHookClosestFilterUnhookable && (TargetChar.m_Solo || TargetChar.m_HookHitDisabled || Char.m_HookHitDisabled))
+				continue;
+			vec2 TargetPos = TargetChar.m_Pos;
 			float d = distance(Char.m_Pos, TargetPos);
-			if(d < ClosestDist && Collision()->IntersectLine(Char.m_Pos, TargetPos, nullptr, nullptr) == 0)
+			if(d < ClosestDist && Collision()->IntersectLineTeleHook(Char.m_Pos, TargetPos, nullptr, nullptr) == 0)
 			{
 				ClosestDist = d;
 				ClosestCid = i;
 			}
 		}
-		if(ClosestCid >= 0)
+		if(ClosestCid >= 0 && DelayReady)
 		{
-			vec2 Diff = GameClient()->m_aClients[ClosestCid].m_RenderPos - Char.m_Pos;
-			pInput->m_TargetX = round_to_int(Diff.x);
-			pInput->m_TargetY = round_to_int(Diff.y);
-			pInput->m_Hook = 1;
+			const CCharacterCore &T = GameClient()->m_aClients[ClosestCid].m_Predicted;
+			vec2 Pred = PredictIntercept(Char.m_Pos, T.m_Pos, T.m_Vel, 80.0f);
+			vec2 Diff = Pred - Char.m_Pos;
+			if(length(Diff) > 1.0f)
+			{
+				vec2 Aim = normalize(Diff) * 250.0f;
+				pInput->m_TargetX = round_to_int(Aim.x);
+				pInput->m_TargetY = round_to_int(Aim.y);
+				pInput->m_Hook = 1;
+				if(Char.m_HookState == HOOK_IDLE)
+					m_LastHookClosestTime = Now;
+			}
 		}
 	}
 
@@ -5101,19 +5813,28 @@ void CArgon::HandleInputFeatures(CNetObj_PlayerInput *pInput, int DummyIndex)
 	if(g_Config.m_ClArgonAutoRehook)
 	{
 		int Hooked = Char.HookedPlayer();
-		if(Hooked >= 0)
+		if(Hooked >= 0 && Hooked < MAX_CLIENTS && GameClient()->m_Snap.m_aCharacters[Hooked].m_Active && Char.m_HookState == HOOK_GRABBED)
 		{
-			float d = distance(Char.m_Pos, GameClient()->m_aClients[Hooked].m_RenderPos);
+			vec2 TargetPos = GameClient()->m_aClients[Hooked].m_Predicted.m_Pos;
+			float d = distance(Char.m_Pos, TargetPos);
 			if(d <= (float)g_Config.m_ClArgonAutoRehookDist)
 			{
 				m_aHookTicks[DummyIndex]++;
-				if(m_aHookTicks[DummyIndex] >= 55)
+				int ResetAt = (g_Config.m_ClArgonAutoRehookMode == 1) ? 20 : 52;
+				if(m_aHookTicks[DummyIndex] >= ResetAt)
 				{
 					pInput->m_Hook = 0;
 					m_aHookTicks[DummyIndex] = 0;
 				}
 				else
 				{
+					vec2 Diff = TargetPos - Char.m_Pos;
+					if(length(Diff) > 1.0f)
+					{
+						vec2 Aim = normalize(Diff) * 250.0f;
+						pInput->m_TargetX = round_to_int(Aim.x);
+						pInput->m_TargetY = round_to_int(Aim.y);
+					}
 					pInput->m_Hook = 1;
 				}
 			}
@@ -5135,8 +5856,10 @@ void CArgon::HandleInputFeatures(CNetObj_PlayerInput *pInput, int DummyIndex)
 				continue;
 			vec2 TargetPos = GameClient()->m_aClients[i].m_RenderPos;
 			float Dy = TargetPos.y - Char.m_Pos.y;
-			if(!g_Config.m_ClArgonBalanceBotBelow && Dy > 20.0f) continue;
-			if(!g_Config.m_ClArgonBalanceBotAbove && Dy < -20.0f) continue;
+			if(!g_Config.m_ClArgonBalanceBotBelow && Dy > 20.0f)
+				continue;
+			if(!g_Config.m_ClArgonBalanceBotAbove && Dy < -20.0f)
+				continue;
 			float d = distance(Char.m_Pos, TargetPos);
 			if(d < BestDist)
 			{
@@ -5188,23 +5911,44 @@ void CArgon::HandleInputFeatures(CNetObj_PlayerInput *pInput, int DummyIndex)
 	if(g_Config.m_ClArgonJetRide || g_Config.m_ClArgonHookRide)
 	{
 		vec2 Target = (g_Config.m_ClArgonJetRide) ? m_JetRidePos : m_HookRidePos;
+		vec2 Delta;
 		if(length(Target) < 1.0f)
-			Target = Char.m_Pos + vec2(100.0f, -100.0f);
+		{
+			vec2 Mouse = GameClient()->m_Controls.m_aMousePos[DummyIndex];
+			Delta = (length(Mouse) > 4.0f) ? Mouse : vec2(100.0f, -100.0f);
+		}
+		else
+		{
+			Delta = Target - Char.m_Pos;
+		}
 
-		vec2 Delta = Target - Char.m_Pos;
-		pInput->m_TargetX = round_to_int(Delta.x);
-		pInput->m_TargetY = round_to_int(Delta.y);
+		vec2 Aim = (length(Delta) > 1.0f) ? (normalize(Delta) * 250.0f) : vec2(250.0f, 0.0f);
+		pInput->m_TargetX = round_to_int(Aim.x);
+		pInput->m_TargetY = round_to_int(Aim.y);
+
+		if(Delta.x > 16.0f)
+			pInput->m_Direction = 1;
+		else if(Delta.x < -16.0f)
+			pInput->m_Direction = -1;
 
 		if(g_Config.m_ClArgonJetRide)
 		{
 			static int s_JetFire = 0;
-			s_JetFire = (s_JetFire + 1) % 3;
-			pInput->m_Fire = (s_JetFire == 0) ? 1 : 0;
-			pInput->m_Jump = 1;
+			int JetPeriod = std::max(2, 6 - std::clamp(g_Config.m_ClArgonJetRideSpeed, 1, 50) / 10);
+			s_JetFire = (s_JetFire + 1) % JetPeriod;
+			pInput->m_WantedWeapon = WEAPON_GUN + 1;
+			if(s_JetFire == 0 || Char.m_Vel.y > 0.5f)
+				pInput->m_Fire = (pInput->m_Fire + 1) | 1;
+			else if((pInput->m_Fire & 1) != 0)
+				pInput->m_Fire = (pInput->m_Fire + 1) & ~1;
+			pInput->m_Jump = (Char.m_Vel.y > 1.5f) ? 1 : 0;
 		}
 		if(g_Config.m_ClArgonHookRide)
 		{
-			pInput->m_Hook = 1;
+			int HookCycle = std::max(12, 65 - std::clamp(g_Config.m_ClArgonHookRideSpeed, 1, 50));
+			static int s_HookRideTick = 0;
+			s_HookRideTick = (s_HookRideTick + 1) % HookCycle;
+			pInput->m_Hook = (s_HookRideTick < HookCycle - 2) ? 1 : 0;
 		}
 	}
 
@@ -5221,40 +5965,39 @@ void CArgon::HandleInputFeatures(CNetObj_PlayerInput *pInput, int DummyIndex)
 			m_DummyFlyTick++;
 
 			int FlyMode = g_Config.m_ClArgonDummyFlyMode; // 0=Hook, 1=Hammer, 2=Both (DeepFly)
+			vec2 AimNorm = (Dist > 1.0f) ? (Diff / Dist) : vec2(0.0f, -1.0f);
 
-			// Emergency unfreeze if partner is frozen:
+			// Emergency unfreeze if partner is frozen (honors m_ClArgonDummyFlyHitFrozen)
 			bool OtherFrozen = (OtherChar.m_FreezeStart > 0 || OtherChar.m_IsInFreeze || OtherChar.m_DeepFrozen || IsFreezeAt(OtherChar.m_Pos));
-			if(OtherFrozen && Dist < 95.0f && !Char.m_HammerHitDisabled)
+			if(OtherFrozen && g_Config.m_ClArgonDummyFlyHitFrozen && Dist < 95.0f && !Char.m_HammerHitDisabled)
 			{
 				pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-				pInput->m_TargetX = round_to_int(Diff.x * 200.0f);
-				pInput->m_TargetY = round_to_int(Diff.y * 200.0f);
+				pInput->m_TargetX = round_to_int(AimNorm.x * 200.0f);
+				pInput->m_TargetY = round_to_int(AimNorm.y * 200.0f);
 				pInput->m_Fire = (pInput->m_Fire + 1) | 1;
 				pInput->m_Hook = 0;
 			}
 			else
 			{
-				// Aim directly at partner for precision grapple
-				pInput->m_TargetX = round_to_int(Diff.x);
-				pInput->m_TargetY = round_to_int(Diff.y);
+				pInput->m_TargetX = round_to_int(AimNorm.x * 200.0f);
+				pInput->m_TargetY = round_to_int(AimNorm.y * 200.0f);
 
 				bool ReadyToHammer = (Dist <= 58.0f) && (FlyMode == 1 || FlyMode == 2) && !Char.m_HammerHitDisabled;
 				if(ReadyToHammer)
 				{
 					pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-					// Swing hammer towards flight direction (or upwards)
-					pInput->m_TargetX = round_to_int(Diff.x * 200.0f);
-					pInput->m_TargetY = round_to_int((Diff.y < 0 ? Diff.y : -80.0f) * 200.0f);
+					vec2 SwingDir = normalize(vec2(Diff.x, Diff.y < 0.0f ? Diff.y : -80.0f));
+					pInput->m_TargetX = round_to_int(SwingDir.x * 200.0f);
+					pInput->m_TargetY = round_to_int(SwingDir.y * 200.0f);
 					pInput->m_Fire = (pInput->m_Fire + 1) | 1;
-					// CRITICAL FLY MECHANIC: Release hook on hammer strike tick so impulse isn't dampened!
 					pInput->m_Hook = 0;
 					if(Char.m_Vel.y > 1.0f)
 						pInput->m_Jump = 1;
 				}
 				else if(FlyMode == 0 || FlyMode == 2)
 				{
-					pInput->m_Fire = 0;
-					// Hook partner to reel them into the hammer strike pocket
+					if((pInput->m_Fire & 1) != 0)
+						pInput->m_Fire = (pInput->m_Fire + 1) & ~1;
 					pInput->m_Hook = 1;
 					if(Char.m_Vel.y > 1.5f || OtherChar.m_Vel.y > 1.5f)
 						pInput->m_Jump = 1;
@@ -5263,8 +6006,6 @@ void CArgon::HandleInputFeatures(CNetObj_PlayerInput *pInput, int DummyIndex)
 		}
 	}
 }
-
-
 
 void CArgon::ConKeyDummyBlocker(IConsole::IResult *pResult, void *pUserData)
 {
@@ -5519,191 +6260,740 @@ bool CArgon::ExecuteBlockerBot(CNetObj_PlayerInput *pInput, int ClientId, int Gu
 	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
 		return false;
 
-	if(!GameClient()->m_Snap.m_aCharacters[ClientId].m_Active)
-		return false;
-
 	const CCharacterCore &BotChar = GameClient()->m_aClients[ClientId].m_Predicted;
+	const int Slot = IsDummy ? 1 : 0;
+	const int Conn = g_Config.m_ClDummy ^ Slot;
 
-	int Slot = IsDummy ? 1 : 0;
-	int PartnerSlot = !Slot;
-
-	if(m_BlockFriendAssistCooldown[Slot] > 0)
-		m_BlockFriendAssistCooldown[Slot]--;
-
-	bool HasPartner = (GuardClientId >= 0 && GuardClientId < MAX_CLIENTS && GuardClientId != ClientId &&
-		GameClient()->m_Snap.m_aCharacters[GuardClientId].m_Active &&
-		GameClient()->m_aClients[GuardClientId].m_Team != TEAM_SPECTATORS);
+	const bool HasPartner = (GuardClientId >= 0 && GuardClientId < MAX_CLIENTS && GuardClientId != ClientId &&
+				 GameClient()->m_Snap.m_aCharacters[GuardClientId].m_Active &&
+				 GameClient()->m_aClients[GuardClientId].m_Team != TEAM_SPECTATORS);
 	const CCharacterCore &PartnerChar = HasPartner ? GameClient()->m_aClients[GuardClientId].m_Predicted : BotChar;
 
-	bool BothBlocking = HasPartner && g_Config.m_ClArgonBlockTeamwork &&
-		(g_Config.m_ClArgonBlockBot || m_MainBlockKeyHeld) &&
-		(g_Config.m_ClArgonDummyBlocker || m_DummyBlockKeyHeld);
+	const int GameTickNow = Client()->GameTick(g_Config.m_ClDummy);
+	// Both packets are sent for the same predicted tick, including after a dummy swap.
+	const int CurTick = Client()->PredGameTick(g_Config.m_ClDummy);
+	if(m_aAiClientId[Slot] != ClientId)
+	{
+		m_aAiClientId[Slot] = ClientId;
+		m_aLastAiTick[Slot] = -1;
+		m_aLastAiActive[Slot] = false;
+		m_aAiSentHistory[Slot].clear();
+		m_aAiPlanner[Slot].ResetCombatOnly();
+		const auto &Prev = m_aBridge[Conn];
+		const bool Resume = Prev.m_OwnId == ClientId && !Prev.m_Applied.empty();
+		m_aPrevAiInput[Slot] = Resume ? Prev.m_Applied.back().m_Input : *pInput;
+		if(!Resume)
+			m_aBridgeFireRevision[Conn] = 0;
+	}
+	const int64_t NowTime = time_get();
+	const int64_t Freq = time_freq();
 
-	// Check freeze state of the bot itself
-	bool BotFrozen = (BotChar.m_FreezeStart > 0 || BotChar.m_IsInFreeze || BotChar.m_DeepFrozen || IsFreezeAt(BotChar.m_Pos));
+	// Reuse the exact input for repeated calls within one predicted tick.
+	if(CurTick == m_aLastAiTick[Slot])
+	{
+		if(m_aLastAiActive[Slot])
+		{
+			*pInput = m_aLastAiOut[Slot];
+			return true;
+		}
+		return false;
+	}
+	m_aLastAiTick[Slot] = CurTick;
+	m_aLastAiActive[Slot] = false;
+
+	auto CommitOut = [&](const CNetObj_PlayerInput &Out) -> bool {
+		*pInput = Out;
+		pInput->m_Fire &= INPUT_STATE_MASK;
+		m_aPrevAiInput[Slot] = *pInput;
+		m_aLastAiOut[Slot] = *pInput;
+		m_aLastAiActive[Slot] = true;
+		m_aAiSentHistory[Slot].push_back(*pInput);
+		if(m_aAiSentHistory[Slot].size() > 6)
+			m_aAiSentHistory[Slot].erase(m_aAiSentHistory[Slot].begin());
+		return true;
+	};
+
+	// Ensure AI fields & WB geometry are initialized ONCE per map so IsInTransitZone/WB checks work on bridge ticks too.
+	if(!m_aAiPlanner[Slot].IsMapLoadedFor(Collision()))
+	{
+		const char *pMap = Client()->ServerInfo().m_aMap;
+		m_aAiPlanner[Slot].OnMapLoad(Collision(), (pMap && pMap[0]) ? pMap : m_aCurrentMap);
+	}
+
+	// The Node planner works asynchronously on server snapshots.
+	const bool Started = m_AiNodeBridge.EnsureStarted();
+	m_AiNodeBridge.Poll();
+	auto &State = m_aBridge[Conn];
+	const bool OwnView = State.m_OwnId == ClientId;
+	if(OwnView && m_AiNodeBridge.ConsumeKillRequest(Conn) && g_Config.m_ClArgonAiAutoRespawn)
+	{
+		CNetMsg_Cl_Kill Msg;
+		Client()->SendPackMsg(Conn, &Msg, MSGFLAG_VITAL);
+	}
+	std::string BridgeSay;
+	while(OwnView && m_AiNodeBridge.ConsumeSayRequest(Conn, BridgeSay))
+	{
+		if(BridgeSay == "/showall 1" || (BridgeSay == "/kill" && g_Config.m_ClArgonAiAutoRespawn))
+		{
+			CNetMsg_Cl_Say Msg;
+			Msg.m_Team = 0;
+			Msg.m_pMessage = BridgeSay.c_str();
+			Client()->SendPackMsg(Conn, &Msg, MSGFLAG_VITAL);
+		}
+	}
+
+	CNetObj_PlayerInput PrevIn = m_aPrevAiInput[Slot];
+	// Fire is a six-bit edge counter. Zero is a valid wrap, not an uninitialized state.
+	const SBridgeInput &BIn = m_AiNodeBridge.GetInput(Conn);
+	if(OwnView && m_AiNodeBridge.HasFreshInput(Conn, 350) && BIn.m_OwnId == ClientId &&
+		BIn.m_Tick <= State.m_Tick && State.m_Tick - BIn.m_Tick <= 18)
+	{
+		CNetObj_PlayerInput Out = PrevIn;
+		Out.m_Direction = std::clamp(BIn.m_Dir, -1, 1);
+		Out.m_Jump = BIn.m_Jump != 0;
+		Out.m_Hook = BIn.m_Hook != 0;
+		Out.m_TargetX = (BIn.m_TargetX == 0 && BIn.m_TargetY == 0) ? 1 : BIn.m_TargetX;
+		Out.m_TargetY = BIn.m_TargetY;
+		Out.m_WantedWeapon = std::clamp(BIn.m_WantedWeapon, 0, (int)NUM_WEAPONS);
+		Out.m_PlayerFlags = BIn.m_PlayerFlags;
+
+		const bool First = m_aBridgeFireRevision[Conn] != BIn.m_Revision;
+		const int Delta = First ? (BIn.m_Fire & 1) : ((BIn.m_Fire - m_aLastBridgeFire[Conn]) & INPUT_STATE_MASK);
+		Out.m_Fire = PrevIn.m_Fire;
+		if(First && (Out.m_Fire & 1))
+			++Out.m_Fire;
+		Out.m_Fire = (Out.m_Fire + Delta) & INPUT_STATE_MASK;
+		m_aLastBridgeFire[Conn] = BIn.m_Fire;
+		m_aBridgeFireRevision[Conn] = BIn.m_Revision;
+		if(State.m_LastDecision != BIn.m_Tick)
+		{
+			State.m_LastDecision = BIn.m_Tick;
+			State.m_ExtraTicks = std::clamp(State.m_Tick - BIn.m_Tick - 1, 0, 1);
+		}
+		if(m_aAiHammerHelperNeedRelease[Slot])
+		{
+			Out.m_Fire = (Out.m_Fire + (Out.m_Fire & 1)) & INPUT_STATE_MASK;
+			m_aAiHammerHelperNeedRelease[Slot] = false;
+		}
+		if(m_aAiHammerHelperCd[Slot] > 0)
+			--m_aAiHammerHelperCd[Slot];
+		if(g_Config.m_ClArgonAiExperimental && g_Config.m_ClArgonAiHammerHelper && HasPartner && CollisionIsValid() &&
+			BotChar.m_FreezeStart <= 0 && !BotChar.m_IsInFreeze && !BotChar.m_DeepFrozen &&
+			!IsFreezeAt(BotChar.m_Pos) && !PartnerChar.m_DeepFrozen && distance(BotChar.m_Pos, PartnerChar.m_Pos) <= 380.0f)
+		{
+			const bool PartnerInFreeze = (PartnerChar.m_FreezeStart > 0 || PartnerChar.m_IsInFreeze || IsFreezeAt(PartnerChar.m_Pos));
+			ArgonAvoidFreeze::SCoopAledPlan Plan;
+			if(ArgonAvoidFreeze::PlanCoopAledRescue(
+				   Collision(),
+				   &GameClient()->m_Teams,
+				   GameClient()->m_PredictedWorld.Switchers(),
+				   BotChar,
+				   PartnerChar,
+				   PartnerInFreeze,
+				   false,
+				   true,
+				   m_aAiHammerHelperCd[Slot],
+				   g_Config.m_SvNoWeakHook != 0,
+				   &Plan))
+			{
+				if(ApplyCoopAledPlan(Plan, &Out, &m_aAiHammerHelperCd[Slot], &m_aAiHammerHelperNeedRelease[Slot]))
+					Out = m_aAiPlanner[Slot].Guard(Collision(), BotChar.m_Tuning, BotChar, Out, PrevIn);
+			}
+		}
+
+		// Never run manual ClArgonAvoidFreeze airbag on top of ddnet-ai bridge inputs (it breaks tube swings & planner lines).
+		if(false && g_Config.m_ClArgonAvoidFreeze && !BIn.m_InFight && CollisionIsValid() &&
+			BotChar.m_FreezeStart <= 0 && !BotChar.m_IsInFreeze && !BotChar.m_DeepFrozen && !IsFreezeAt(BotChar.m_Pos))
+		{
+			auto &World = GameClient()->m_PredictedWorld;
+			const auto &vSw = World.Switchers();
+			const bool NoWeak = GameClient()->m_GameInfo.m_NoWeakHookAndBounce || (g_Config.m_SvNoWeakHook != 0);
+			bool HasEnemyPuller = false;
+			vec2 EnemyPullerPos(0.0f, 0.0f);
+
+			const bool PlayerHook = BotChar.m_HookState == HOOK_GRABBED && BotChar.HookedPlayer() >= 0;
+			const bool Launch = Out.m_Hook && (BotChar.m_HookState == HOOK_IDLE || BotChar.m_HookState == HOOK_FLYING);
+			CArgonHookAvoid Avoid(Collision(), &GameClient()->m_Teams, ClientId, NoWeak, CurTick);
+			const vec2 Origin = BotChar.m_HookState == HOOK_FLYING ? BotChar.m_HookPos : BotChar.m_Pos;
+			const vec2 RawAim = vec2((float)Out.m_TargetX, (float)Out.m_TargetY);
+			const vec2 Aim = BotChar.m_HookState == HOOK_FLYING ? BotChar.m_HookDir : (length(RawAim) > 0.001f ? normalize(RawAim) : vec2(1.0f, 0.0f));
+			const vec2 End = Origin + Aim * BotChar.m_Tuning.m_HookLength;
+
+			bool HasNearbyEnemy = false;
+			int ClosestEnemyId = -1;
+			float ClosestEnemyDist = 1e9f;
+			for(int Id = 0; Id < MAX_CLIENTS; ++Id)
+			{
+				if(Id == ClientId || !GameClient()->m_Snap.m_aCharacters[Id].m_Active)
+					continue;
+				if(HasPartner && Id == GuardClientId)
+					continue;
+				const CCharacterCore &Other = GameClient()->m_aClients[Id].m_Predicted;
+				const float D = distance(Other.m_Pos, BotChar.m_Pos);
+				if(D < ClosestEnemyDist)
+				{
+					ClosestEnemyDist = D;
+					ClosestEnemyId = Id;
+				}
+				if(D <= 240.0f)
+					HasNearbyEnemy = true;
+				if(Other.HookedPlayer() == ClientId)
+				{
+					HasEnemyPuller = true;
+					EnemyPullerPos = Other.m_Pos;
+				}
+				if(Id == BotChar.HookedPlayer() || Other.HookedPlayer() == ClientId ||
+					D <= 64.0f ||
+					(Launch && distance(Other.m_Pos, ClosestPointOnSegment(Origin, End, Other.m_Pos)) <= 64.0f))
+				{
+					Avoid.Add(Other, Id);
+				}
+			}
+
+			// 0ms client-tick No-Pullout Shield: if we have an enemy frozen & hooked on a 1-tile freeze, don't yank them onto dry tiles!
+			if(Out.m_Hook && BotChar.m_HookState == HOOK_GRABBED && BotChar.HookedPlayer() >= 0 &&
+				BotChar.HookedPlayer() < MAX_CLIENTS && (!HasPartner || BotChar.HookedPlayer() != GuardClientId))
+			{
+				const int HookedCid = BotChar.HookedPlayer();
+				const CCharacterCore &HookedChar = GameClient()->m_aClients[HookedCid].m_Predicted;
+				int EnFrzTicks = 0;
+				bool EnInFrz = false;
+				const bool EnFrozen = GetPlayerFreezeState(HookedCid, &EnFrzTicks, &EnInFrz) || HookedChar.m_FreezeStart > 0 || HookedChar.m_IsInFreeze;
+				if(ArgonAvoidFreeze::ShouldReleaseHookOnFrozenEnemy(
+					   Collision(), &GameClient()->m_Teams, vSw, BotChar, HookedChar, EnFrozen, Out.m_Direction, NoWeak))
+				{
+					Out.m_Hook = 0;
+				}
+			}
+
+			// 0ms client-tick Anti-Unfreeze Guard: suppress stale bridge hammer presses that would free an already-frozen enemy onto dry ground
+			const bool PressingFire = ((Out.m_Fire & 1) != 0) && ((PrevIn.m_Fire & 1) == 0);
+			const bool UsingHammer = (Out.m_WantedWeapon == WEAPON_HAMMER + 1) ||
+						 (Out.m_WantedWeapon == 0 && BotChar.m_ActiveWeapon == WEAPON_HAMMER);
+			if(PressingFire && UsingHammer && ClosestEnemyId >= 0 && ClosestEnemyDist <= 64.0f)
+			{
+				const bool PartnerFrozenClose = HasPartner && distance(BotChar.m_Pos, PartnerChar.m_Pos) <= 72.0f &&
+								(PartnerChar.m_FreezeStart > 0 || PartnerChar.m_IsInFreeze || IsFreezeAt(PartnerChar.m_Pos));
+				if(!PartnerFrozenClose)
+				{
+					const CCharacterCore &TargetChar = GameClient()->m_aClients[ClosestEnemyId].m_Predicted;
+					int EnFrzTicks = 0;
+					bool EnInFrz = false;
+					const bool EnFrozen = GetPlayerFreezeState(ClosestEnemyId, &EnFrzTicks, &EnInFrz) || TargetChar.m_FreezeStart > 0 || TargetChar.m_IsInFreeze;
+					if(ArgonAvoidFreeze::ShouldSuppressUnfreezeHammer(
+						   Collision(), &GameClient()->m_Teams, vSw, BotChar, TargetChar, EnFrozen, Out.m_TargetX, Out.m_TargetY, NoWeak))
+					{
+						Out.m_Fire = (PrevIn.m_Fire & ~1) & INPUT_STATE_MASK;
+					}
+				}
+			}
+
+			// 0ms client-tick Opportunistic Freeze Kill Hammer (fires before bridge lag if inescapable 15-tick freeze throw opens!)
+			if((BIn.m_InFight || (HasNearbyEnemy && !m_aAiPlanner[Slot].IsInTransitZone(BotChar.m_Pos))) &&
+				ClosestEnemyId >= 0 && ClosestEnemyDist <= 62.5f &&
+				m_aAiHammerHelperCd[Slot] <= 0 && !m_aAiHammerHelperNeedRelease[Slot])
+			{
+				const CCharacterCore &TargetChar = GameClient()->m_aClients[ClosestEnemyId].m_Predicted;
+				int EnFrzTicks = 0;
+				bool EnInFrz = false;
+				const bool EnFrozen = GetPlayerFreezeState(ClosestEnemyId, &EnFrzTicks, &EnInFrz) || TargetChar.m_FreezeStart > 0 || TargetChar.m_IsInFreeze;
+				int KillTx = 0, KillTy = 0;
+				if(ArgonAvoidFreeze::PlanInstantKillHammer(
+					   Collision(), &GameClient()->m_Teams, vSw, BotChar, TargetChar, EnFrozen, NoWeak, &KillTx, &KillTy))
+				{
+					Out.m_WantedWeapon = WEAPON_HAMMER + 1;
+					Out.m_TargetX = KillTx;
+					Out.m_TargetY = KillTy;
+					Out.m_Fire = (Out.m_Fire + ((Out.m_Fire & 1) ? 2 : 1)) & INPUT_STATE_MASK;
+					m_aAiHammerHelperCd[Slot] = 10;
+					m_aAiHammerHelperNeedRelease[Slot] = true;
+				}
+			}
+
+			const bool ArmAirbag = BIn.m_InFight || HasEnemyPuller || (HasNearbyEnemy && !m_aAiPlanner[Slot].IsInTransitZone(BotChar.m_Pos));
+			if(ArmAirbag)
+			{
+				if(PlayerHook || Launch || HasEnemyPuller)
+					Avoid.Adjust(Out, 16, true, vSw);
+
+				const int TriggerHorizon = HasEnemyPuller ? 14 : 11;
+				const int Imminent = ArgonAvoidFreeze::SimulatePathEx(
+					Collision(), &GameClient()->m_Teams, vSw, BotChar,
+					Out.m_Direction, Out.m_Jump ? 1 : 0, 0, Out.m_Hook ? 1 : 0,
+					Out.m_Direction, TriggerHorizon, TriggerHorizon, HasEnemyPuller, EnemyPullerPos, NoWeak);
+				if(Imminent > 0 || HasEnemyPuller)
+				{
+					SAvoidFreezeConfig AfCfg;
+					AfCfg.m_LookaheadTicks = TriggerHorizon;
+					AfCfg.m_AllowJump = true;
+					AfCfg.m_AllowHook = true;
+					AfCfg.m_CheckStartIgnore = false;
+					AfCfg.m_StartIgnore = false;
+					AfCfg.m_InBlockCombat = true;
+					AfCfg.m_StrictHorizon = true;
+					AfCfg.m_AllowWallRescueInCombat = true;
+					AfCfg.m_HasEnemyPuller = HasEnemyPuller;
+					AfCfg.m_EnemyPullerPos = EnemyPullerPos;
+					AfCfg.m_NoWeakHookAndBounce = NoWeak;
+					AfCfg.m_PredTick = CurTick;
+					AfCfg.m_LocalCid = ClientId;
+					ArgonAvoidFreeze::ApplyAvoidFreeze(Collision(), &GameClient()->m_Teams, vSw, BotChar, &Out, AfCfg, false);
+				}
+			}
+		}
+		return CommitOut(Out);
+	}
+	m_aBridgeFireRevision[Conn] = 0;
+	// Never interleave a second planner's hook or respawn with a DDNet-AI route.
+	if(Started || m_AiNodeBridge.IsConnected() || !GameClient()->m_Snap.m_aCharacters[ClientId].m_Active)
+	{
+		CNetObj_PlayerInput Idle = PrevIn;
+		Idle.m_Direction = Idle.m_Jump = Idle.m_Hook = 0;
+		Idle.m_Fire = (Idle.m_Fire + (Idle.m_Fire & 1)) & INPUT_STATE_MASK;
+		if(Idle.m_TargetX == 0 && Idle.m_TargetY == 0)
+			Idle.m_TargetY = -1;
+		return CommitOut(Idle);
+	}
+
+	// Helper: DDNet-AI Auto-Respawn + /kill KillFallback (exact killFallback.ts behavior for Main & Dummy)
+	auto TriggerAiRespawn = [&](const char *pReason) {
+		if(NowTime - m_aAiLastKillTime[Slot] < Freq * 5)
+			return;
+		m_aAiLastKillTime[Slot] = NowTime;
+		m_aAiKillSentTime[Slot] = NowTime;
+		m_aAiPendingSlashKill[Slot] = !IsDummy; // /kill chat fallback for main if server has Kill Protection
+		m_aAiPlanner[Slot].ClearNavRespawn();
+		m_aAiPlanner[Slot].Reset();
+		m_aAiSentHistory[Slot].clear();
+		for(int k = 0; k < MAX_CLIENTS; k++)
+		{
+			m_aAiLastSeenDist[Slot][k] = -1.0f;
+			m_aAiFrozenSinceTick[Slot][k] = -1;
+		}
+		m_aWbLowerRole[Slot] = false;
+		m_aWbWantSince[Slot] = -1;
+		if(IsDummy)
+			SendDummyKill();
+		else
+			GameClient()->SendKill();
+		(void)pReason;
+	};
+
+	// Check pending /kill fallback (if protocol SendKill was blocked by server Kill Protection for >= 1s)
+	if(!IsDummy && m_aAiPendingSlashKill[Slot] && (NowTime - m_aAiKillSentTime[Slot] >= Freq))
+	{
+		m_aAiPendingSlashKill[Slot] = false;
+		if(g_Config.m_ClArgonAiAutoRespawn && (BotChar.m_FreezeStart > 0 || BotChar.m_IsInFreeze || BotChar.m_DeepFrozen || m_aAiPlanner[Slot].NeedsRespawnForNav()))
+		{
+			GameClient()->m_Chat.SendChatQueued("/kill");
+		}
+	}
+
+	const int AiMode = std::clamp(g_Config.m_ClArgonAiMode, 0, 4); // 0=Bodyguard, 1=FullMap, 2=LeftWB, 3=RightWB, 4=AutoWB
+	const bool IsWbMode = (AiMode >= 2 && AiMode <= 4);
+	const bool IsFullMapMode = (AiMode == 1);
+	const bool BodyguardOnly = (AiMode == 0) && IsDummy && g_Config.m_ClArgonBodyguard && !g_Config.m_ClArgonDummyBlocker && !m_DummyBlockKeyHeld;
+	const float GuardDist = (float)std::clamp(g_Config.m_ClArgonBodyguardDistance, 50, 800);
+	const int GuardMode = std::clamp(g_Config.m_ClArgonBodyguardMode, 0, 2);
+	float EngagementRadius = IsFullMapMode ? 100000.0f : (float)g_Config.m_ClArgonDummyBlockerRadius;
+	if(!IsFullMapMode && EngagementRadius < 200.0f)
+		EngagementRadius = 800.0f;
+	if(BodyguardOnly && GuardMode == 1)
+		EngagementRadius = std::max(GuardDist + 220.0f, 320.0f);
+
+	// Resolve WB side (-1 = Left WB, +1 = Right WB, 0 = none)
+	int WbSide = 0;
+	if(IsWbMode && m_aAiPlanner[Slot].HasWb())
+	{
+		if(AiMode == 2)
+			WbSide = -1;
+		else if(AiMode == 3)
+			WbSide = 1;
+		else
+		{
+			int LeftCount = 0, RightCount = 0;
+			for(int i = 0; i < MAX_CLIENTS; ++i)
+			{
+				if(i == ClientId || !GameClient()->m_Snap.m_aCharacters[i].m_Active || GameClient()->m_aClients[i].m_Team == TEAM_SPECTATORS)
+					continue;
+				vec2 P = GameClient()->m_aClients[i].m_Predicted.m_Pos;
+				if(m_aAiPlanner[Slot].IsInWbZone(-1, P))
+					LeftCount++;
+				if(m_aAiPlanner[Slot].IsInWbZone(1, P))
+					RightCount++;
+			}
+			WbSide = m_aAiPlanner[Slot].PickAutoWbSide(LeftCount, RightCount, BotChar.m_Pos);
+		}
+	}
+
+	// Fallback C++ planner while Node engine warms up: Reuse PrevIn already populated above
+
+	// Check freeze state of the bot itself + DDNet-AI Auto-Respawn
+	// IMPORTANT: If actively crossing Copy Love Box freeze tube / drop chute, freezing mid-air is EXPECTED (crossing.ts:466)!
+	int SelfFreezeTicks = 0;
+	bool SelfInFreeze = false;
+	bool BotFrozen = GetPlayerFreezeState(ClientId, &SelfFreezeTicks, &SelfInFreeze) || BotChar.m_DeepFrozen;
 	if(BotFrozen)
 	{
-		if(IsDummy)
+		if(WbSide != 0 && m_aAiPlanner[Slot].IsCrossingActive() && !BotChar.m_DeepFrozen)
 		{
+			const SArgonWbSide &Side = m_aAiPlanner[Slot].GetWbSide(WbSide);
+			vec2 SpotPos = !Side.m_vSpots.empty() ? vec2((float)Side.m_vSpots[0].x * 32.0f + 16.0f, (float)Side.m_vSpots[0].y * 32.0f + 16.0f) : BotChar.m_Pos;
+			CNetObj_PlayerInput Nav = m_aAiPlanner[Slot].NavigateTo(Collision(), BotChar.m_Tuning, BotChar, SpotPos, PrevIn, CurTick, WbSide, true, SelfFreezeTicks);
+			if(m_aAiPlanner[Slot].IsCrossingActive())
+				return CommitOut(Nav);
+		}
+
+		if(m_aAiFrozenTicks[Slot] == 0 && !m_aAiPlanner[Slot].IsInTransitZone(BotChar.m_Pos))
+			m_aAiPlanner[Slot].NoteSelfFrozen(BotChar.m_Pos, BotChar.m_Vel);
+		m_aAiFrozenTicks[Slot]++;
+		if(IsDummy)
 			m_DummyFrozenTicks++;
-			if(g_Config.m_ClArgonDummyAutoReset && m_DummyFrozenTicks >= 500) // 10 seconds @ 50 ticks/sec
+
+		if(g_Config.m_ClArgonAiAutoRespawn)
+		{
+			const int RespawnTicks = std::clamp(g_Config.m_ClArgonAiRespawnSec, 1, 20) * 50;
+			const bool DeepTooLong = BotChar.m_DeepFrozen && m_aAiFrozenTicks[Slot] >= 75;
+			const bool PartnerRescuing = HasPartner && !PartnerChar.m_DeepFrozen &&
+						     !(PartnerChar.m_FreezeStart > 0 || PartnerChar.m_IsInFreeze) &&
+						     distance(BotChar.m_Pos, PartnerChar.m_Pos) < 120.0f;
+			if(DeepTooLong || (!PartnerRescuing && m_aAiFrozenTicks[Slot] >= RespawnTicks))
 			{
-				SendDummyKill();
-				m_DummyFrozenTicks = 0;
-				m_DummyParkouring = true;
-				m_DummyParkourIndex = 0;
-				m_DummyParkourStuckTimer = 0;
+				TriggerAiRespawn("frozen");
+				m_aAiFrozenTicks[Slot] = 0;
+				if(IsDummy)
+					m_DummyFrozenTicks = 0;
 			}
 		}
-		return false;
-	}
-	else
-	{
-		if(IsDummy)
+		else if(IsDummy && g_Config.m_ClArgonDummyAutoReset && m_DummyFrozenTicks >= 500)
+		{
+			SendDummyKill();
 			m_DummyFrozenTicks = 0;
-	}
-
-	float EngagementRadius = (float)g_Config.m_ClArgonDummyBlockerRadius;
-	if(EngagementRadius < 100.0f)
-		EngagementRadius = 800.0f;
-
-	// Helper lambda to hold guard position next to partner (for Dummy)
-	auto HoldGuardPosition = [&]() {
-		m_BlockTargetCid[Slot] = -1;
-		m_BlockAggroTimer[Slot] = 0;
-		m_vBlockPath[Slot].clear();
-
-		if(IsDummy && HasPartner)
-		{
-			pInput->m_Hook = 0;
-			float DistToGuard = distance(BotChar.m_Pos, PartnerChar.m_Pos);
-			if(DistToGuard < 80.0f)
-			{
-				pInput->m_Direction = (BotChar.m_Pos.x < PartnerChar.m_Pos.x) ? -1 : 1;
-				pInput->m_Jump = 0;
-			}
-			else if(DistToGuard > 140.0f)
-			{
-				pInput->m_Direction = (PartnerChar.m_Pos.x > BotChar.m_Pos.x) ? 1 : -1;
-				if(Collision()->CheckPoint(round_to_int(BotChar.m_Pos.x + pInput->m_Direction * 20.0f), round_to_int(BotChar.m_Pos.y)))
-					pInput->m_Jump = 1;
-				else
-					pInput->m_Jump = 0;
-			}
-			else
-			{
-				pInput->m_Direction = 0;
-				pInput->m_Jump = 0;
-			}
-
-			ApplyAvoidFreeze(BotChar, pInput, false);
-			return true;
+			m_DummyParkouring = true;
+			m_DummyParkourIndex = 0;
+			m_DummyParkourStuckTimer = 0;
 		}
-
+		if(IsDummy)
+		{
+			CNetObj_PlayerInput Neutral = PrevIn;
+			if((Neutral.m_Fire & 1) != 0)
+				Neutral.m_Fire = (PrevIn.m_Fire + 1) & ~1;
+			Neutral.m_Direction = 0;
+			Neutral.m_Jump = 0;
+			Neutral.m_Hook = 0;
+			return CommitOut(Neutral);
+		}
 		return false;
-	};
+	}
+	m_aAiFrozenTicks[Slot] = 0;
+	if(IsDummy)
+		m_DummyFrozenTicks = 0;
 
-	// Helper lambda for victory celebration
-	auto CelebrateVictory = [&]() {
-		m_BlockTargetCid[Slot] = -1;
-		m_BlockAggroTimer[Slot] = 0;
-		m_vBlockPath[Slot].clear();
-		pInput->m_Hook = 0;
-
-		if(IsDummy && g_Config.m_ClArgonDummyBlockerCelebrate)
-		{
-			m_BlockCelebrating[Slot] = true;
-			// Switch to gun and shoot playfully into the air
-			pInput->m_WantedWeapon = WEAPON_GUN + 1;
-			float Sway = std::sin(Client()->LocalTime() * 8.0f) * 45.0f;
-			pInput->m_TargetX = round_to_int(Sway);
-			pInput->m_TargetY = -200;
-			pInput->m_Fire = (pInput->m_Fire + 1) | 1;
-
-			if(HasPartner)
-			{
-				float DistToGuard = distance(BotChar.m_Pos, PartnerChar.m_Pos);
-				if(DistToGuard > 130.0f)
-				{
-					pInput->m_Direction = (PartnerChar.m_Pos.x > BotChar.m_Pos.x) ? 1 : -1;
-					if(Collision()->CheckPoint(round_to_int(BotChar.m_Pos.x + pInput->m_Direction * 20.0f), round_to_int(BotChar.m_Pos.y)))
-						pInput->m_Jump = 1;
-					else
-						pInput->m_Jump = 0;
-				}
-				else
-				{
-					pInput->m_Direction = 0;
-					pInput->m_Jump = 0;
-				}
-			}
-
-			ApplyAvoidFreeze(BotChar, pInput, false);
-			return true;
-		}
-
-		return HoldGuardPosition();
-	};
-
-	// =========================================================================
-	// TEAMWORK 1: MUTUAL RESCUE & HAMMER UNFREEZE
-	// If partner is frozen or in danger of falling into freeze, rescue partner immediately!
-	// =========================================================================
-	bool PartnerInFreeze = HasPartner && (PartnerChar.m_FreezeStart > 0 || PartnerChar.m_IsInFreeze || PartnerChar.m_DeepFrozen || IsFreezeAt(PartnerChar.m_Pos));
-	bool PartnerGrounded = HasPartner && (Collision()->CheckPoint(round_to_int(PartnerChar.m_Pos.x), round_to_int(PartnerChar.m_Pos.y + 16.0f)) != 0);
-	vec2 PartnerFuture = PartnerChar.m_Pos + PartnerChar.m_Vel * 3.5f;
-	bool PartnerFallingToFreeze = HasPartner && (!PartnerGrounded && (IsFreezeAt(PartnerFuture) || IsFreezeAt(PartnerChar.m_Pos + vec2(0, 32.0f))));
-
-	if(HasPartner && g_Config.m_ClArgonBlockTeamwork && (PartnerInFreeze || PartnerFallingToFreeze))
+	// If navigator detected bot is trapped/unreachable from WB or stalled -> Auto-Respawn back to spawn!
+	if(g_Config.m_ClArgonAiAutoRespawn && m_aAiPlanner[Slot].NeedsRespawnForNav())
 	{
-		float DistToPartner = distance(BotChar.m_Pos, PartnerChar.m_Pos);
-		bool LoSToPartner = (Collision()->IntersectLine(BotChar.m_Pos, PartnerChar.m_Pos, nullptr, nullptr) == 0) &&
-			!CheckFreezePath(BotChar.m_Pos, PartnerChar.m_Pos);
+		TriggerAiRespawn("nav-stuck");
+		return true;
+	}
 
-		if(LoSToPartner && DistToPartner < 375.0f)
+	// 1. High-priority Partner Rescue (if guarded player is frozen and reachable)
+	int PartnerFreezeTicks = 0;
+	bool PartnerInFreeze = false;
+	const bool PartnerFrozen = HasPartner && (GetPlayerFreezeState(GuardClientId, &PartnerFreezeTicks, &PartnerInFreeze) || PartnerChar.m_DeepFrozen);
+	if(HasPartner && PartnerFrozen && !PartnerChar.m_DeepFrozen && CollisionIsValid())
+	{
+		ArgonAvoidFreeze::SCoopAledPlan Plan;
+		if(ArgonAvoidFreeze::PlanCoopAledRescue(
+			   Collision(),
+			   &GameClient()->m_Teams,
+			   GameClient()->m_PredictedWorld.Switchers(),
+			   BotChar,
+			   PartnerChar,
+			   PartnerFrozen,
+			   false,
+			   true,
+			   0,
+			   g_Config.m_SvNoWeakHook != 0,
+			   &Plan))
 		{
-			pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-
-			// If partner is in hammer reach: strike with hammer to UNFREEZE!
-			if(PartnerInFreeze && DistToPartner < 95.0f && !IsFreezeAt(BotChar.m_Pos) && !BotChar.m_HammerHitDisabled)
+			CNetObj_PlayerInput Rescue = PrevIn;
+			if(ApplyCoopAledPlan(Plan, &Rescue, nullptr, nullptr))
 			{
-				pInput->m_Fire = (pInput->m_Fire + 1) | 1;
-				vec2 UnfreezeAim = PartnerChar.m_Pos - BotChar.m_Pos;
-				pInput->m_TargetX = round_to_int(UnfreezeAim.x * 200.0f);
-				pInput->m_TargetY = round_to_int(UnfreezeAim.y * 200.0f);
-				pInput->m_Hook = 0;
+				Rescue = m_aAiPlanner[Slot].Guard(Collision(), BotChar.m_Tuning, BotChar, Rescue, PrevIn);
+				return CommitOut(Rescue);
 			}
-			else
-			{
-				// Partner is falling or in pit: hook to pull onto safe ground!
-				pInput->m_Fire = 0;
-				vec2 HookAim = PartnerChar.m_Pos - BotChar.m_Pos;
-				pInput->m_TargetX = round_to_int(HookAim.x);
-				pInput->m_TargetY = round_to_int(HookAim.y);
-				pInput->m_Hook = 1;
-
-				vec2 SafePull = BotChar.m_Pos - PartnerChar.m_Pos;
-				if(SafePull.x > 8.0f)
-					pInput->m_Direction = 1;
-				else if(SafePull.x < -8.0f)
-					pInput->m_Direction = -1;
-				else
-					pInput->m_Direction = 0;
-
-				pInput->m_Jump = 1;
-			}
-
-			ApplyAvoidFreeze(BotChar, pInput, false);
-			return true;
 		}
 	}
 
-	// 1. Target Acquisition: priority for attackers, partner threats, war list, or nearest enemy
-	int BestTarget = -1;
-	int BestPriority = -1;
-	float BestDist = 1e9f;
+	const int LocalTeam = GameClient()->m_Teams.Team(ClientId);
+	const bool BothBlocking = HasPartner && g_Config.m_ClArgonBlockTeamwork &&
+				  (g_Config.m_ClArgonBlockBot || m_MainBlockKeyHeld) &&
+				  (g_Config.m_ClArgonDummyBlocker || g_Config.m_ClArgonBodyguard || m_DummyBlockKeyHeld);
 
-	int PartnerTarget = (BothBlocking && m_BlockTargetCid[PartnerSlot] >= 0) ? m_BlockTargetCid[PartnerSlot] : -1;
+	// If in WB mode and bot is crossing OR not inside WB hall yet, finish crossing/navigation into WB hall!
+	if(WbSide != 0 && (m_aAiPlanner[Slot].IsCrossingActive() || !m_aAiPlanner[Slot].IsInWbHall(WbSide, BotChar.m_Pos)))
+	{
+		const SArgonWbSide &Side = m_aAiPlanner[Slot].GetWbSide(WbSide);
+		vec2 SpotPos = !Side.m_vSpots.empty() ? vec2((float)Side.m_vSpots[0].x * 32.0f + 16.0f, (float)Side.m_vSpots[0].y * 32.0f + 16.0f) : BotChar.m_Pos;
+		CNetObj_PlayerInput Nav = m_aAiPlanner[Slot].NavigateTo(Collision(), BotChar.m_Tuning, BotChar, SpotPos, PrevIn, CurTick, WbSide, false, 0);
+		m_BlockTargetCid[Slot] = -1;
+		return CommitOut(Nav);
+	}
+
+	// Update 1-to-1 ddnet-ai atUs / atFriend / frozenSince / inputIdle memory (150t aggressor, 500t AFK)
+	for(int i = 0; i < MAX_CLIENTS; ++i)
+	{
+		if(i == ClientId || !GameClient()->m_Snap.m_aCharacters[i].m_Active || GameClient()->m_aClients[i].m_Team == TEAM_SPECTATORS)
+		{
+			m_aAiAtUsTick[Slot][i] = 0;
+			m_aAiAtFriendTick[Slot][i] = 0;
+			m_aAiFrozenSinceTick[Slot][i] = -1;
+			m_aAiLastSeenDist[Slot][i] = -1.0f;
+			m_aAiLastInputSig[Slot][i].m_Valid = false;
+			continue;
+		}
+		const CCharacterCore &TChar = GameClient()->m_aClients[i].m_Predicted;
+		const bool TFrozen = GetPlayerFreezeState(i, nullptr, nullptr) || TChar.m_DeepFrozen;
+		if(TFrozen)
+		{
+			if(m_aAiFrozenSinceTick[Slot][i] < 0 || CurTick < m_aAiFrozenSinceTick[Slot][i])
+				m_aAiFrozenSinceTick[Slot][i] = CurTick;
+		}
+		else
+		{
+			m_aAiFrozenSinceTick[Slot][i] = -1;
+		}
+
+		const int TAttack = GameClient()->m_Snap.m_aCharacters[i].m_Cur.m_AttackTick;
+		SAiInputSig &Sig = m_aAiLastInputSig[Slot][i];
+		if(!Sig.m_Valid)
+		{
+			Sig = {true, TChar.m_Pos.x, TChar.m_Vel.x, TChar.m_Vel.y, TChar.m_HookState, TChar.m_Angle, TAttack};
+			m_aAiInputFirstSeenTick[Slot][i] = CurTick;
+			m_aAiInputChangedTick[Slot][i] = -1;
+		}
+		else
+		{
+			bool Changed = (std::fabs(TChar.m_Pos.x - Sig.m_PosX) > 0.25f) ||
+				       (std::fabs(TChar.m_Vel.x - Sig.m_VelX) > 0.05f) ||
+				       (std::fabs(TChar.m_Vel.y - Sig.m_VelY) > 0.05f) ||
+				       (TChar.m_HookState != Sig.m_HookState) ||
+				       (TChar.m_Angle != Sig.m_Angle) ||
+				       (TAttack != Sig.m_AttackTick);
+			if(Changed)
+			{
+				Sig = {true, TChar.m_Pos.x, TChar.m_Vel.x, TChar.m_Vel.y, TChar.m_HookState, TChar.m_Angle, TAttack};
+				m_aAiInputChangedTick[Slot][i] = CurTick;
+			}
+		}
+
+		float D = distance(BotChar.m_Pos, TChar.m_Pos);
+		if(TChar.HookedPlayer() == ClientId || (D <= 240.0f && !TFrozen))
+			m_aAiAtUsTick[Slot][i] = CurTick;
+		if(HasPartner && (TChar.HookedPlayer() == GuardClientId || (distance(PartnerChar.m_Pos, TChar.m_Pos) <= 240.0f && !TFrozen)))
+			m_aAiAtFriendTick[Slot][i] = CurTick;
+	}
+
+	auto IsInputIdle = [&](int i) -> bool {
+		const SAiInputSig &Sig = m_aAiLastInputSig[Slot][i];
+		if(!Sig.m_Valid)
+			return false;
+		int Changed = m_aAiInputChangedTick[Slot][i];
+		if(Changed < 0)
+			return (CurTick - m_aAiInputFirstSeenTick[Slot][i]) > 500;
+		return (CurTick - Changed) > 500;
+	};
+	auto AwayInGame = [&](int i) -> bool {
+		const bool ServerAfk = GameClient()->m_aClients[i].m_Afk || GameClient()->m_aClients[i].m_Paused || GameClient()->m_aClients[i].m_Spec;
+		return ServerAfk || IsInputIdle(i);
+	};
+	(void)m_aAiPlanner[Slot].GetWbSide(1);
+
+	// Exact ddnet-ai wbLowerRole & wbGuard state for Wayblock corridor / shelf intercept
+	bool WbLowerRole = false;
+	bool WbHasGuardAnchor = false;
+	ivec2 WbGuardAnchor(0, 0);
+	int WbCorridorTarget = -1;
+	int WbRoute2Target = -1;
+	if(WbSide != 0)
+	{
+		const SArgonWbSide &Side = m_aAiPlanner[Slot].GetWbSide(WbSide);
+		const SArgonWbGuardGeom Geom = m_aAiPlanner[Slot].GetWbGuardGeom(WbSide);
+		if(!Side.m_vSpots.empty())
+		{
+			const ivec2 FirstSpot = Side.m_vSpots[0];
+			const int LoX = std::min(FirstSpot.x, Geom.m_Job.x) - 2;
+			const int HiX = std::max(FirstSpot.x, Geom.m_Job.x) + 2;
+			const int MyTx = (int)std::floor(BotChar.m_Pos.x / 32.0f);
+			const int MyTy = (int)std::floor(BotChar.m_Pos.y / 32.0f);
+			const bool OnFirst = (std::abs(MyTx - FirstSpot.x) <= 1 && std::abs(MyTy - FirstSpot.y) <= 1);
+			const bool Below = m_aAiPlanner[Slot].IsInWbHall(WbSide, BotChar.m_Pos) && (MyTy - FirstSpot.y >= 4);
+			bool Held = false;
+			bool Race = false;
+			for(int f = 0; f < MAX_CLIENTS; ++f)
+			{
+				if(f == ClientId || !GameClient()->m_Snap.m_aCharacters[f].m_Active || GameClient()->m_aClients[f].m_Team == TEAM_SPECTATORS)
+					continue;
+				bool IsFriendly = (HasPartner && f == GuardClientId) ||
+						  IsTeamPlayer(f) ||
+						  (LocalTeam > 0 && GameClient()->m_Teams.SameTeam(ClientId, f)) ||
+						  (!IsWarPlayer(f) && GameClient()->m_aClients[f].m_Friend);
+				if(!IsFriendly)
+					continue;
+				const CCharacterCore &FC = GameClient()->m_aClients[f].m_Predicted;
+				if(!(HasPartner && f == GuardClientId) && GetPlayerFreezeState(f, nullptr, nullptr))
+					continue;
+				int Fx = (int)std::floor(FC.m_Pos.x / 32.0f);
+				int Fy = (int)std::floor(FC.m_Pos.y / 32.0f);
+				if(Fx >= LoX && Fx <= HiX && std::abs(Fy - FirstSpot.y) <= 1)
+					Held = true;
+				if(HasPartner && f == GuardClientId && OnFirst && std::abs(Fx - FirstSpot.x) <= 1 && std::abs(Fy - FirstSpot.y) <= 1 && ClientId > f)
+					Race = true;
+			}
+			if(Held && !OnFirst)
+				m_aWbLowerHeldTick[Slot] = CurTick;
+			else if(OnFirst)
+				m_aWbLowerHeldTick[Slot] = -10000;
+			int SinceHeld = CurTick - m_aWbLowerHeldTick[Slot];
+			bool WantLower = Race || Below || (!OnFirst && (Held || (SinceHeld >= 0 && SinceHeld < 25)));
+			if(WantLower == m_aWbLowerRole[Slot])
+			{
+				m_aWbWantSince[Slot] = -1;
+			}
+			else
+			{
+				if(m_aWbWantSince[Slot] < 0 || CurTick < m_aWbWantSince[Slot])
+					m_aWbWantSince[Slot] = CurTick;
+				if(Race || CurTick - m_aWbWantSince[Slot] >= 10)
+				{
+					m_aWbLowerRole[Slot] = WantLower;
+					m_aWbWantSince[Slot] = -1;
+				}
+			}
+			WbLowerRole = m_aWbLowerRole[Slot];
+
+			if(!WbLowerRole && (MyTy - Geom.m_Job.y) < 4)
+			{
+				bool Route1 = false;
+				bool RopedWithNonCorridor = false;
+				std::vector<int> vCorridor;
+				int BestRoute2Frz = 1e9;
+				for(int i = 0; i < MAX_CLIENTS; ++i)
+				{
+					if(i == ClientId || (HasPartner && i == GuardClientId))
+						continue;
+					if(!GameClient()->m_Snap.m_aCharacters[i].m_Active || GameClient()->m_aClients[i].m_Team == TEAM_SPECTATORS)
+						continue;
+					if(LocalTeam > 0 && GameClient()->m_Teams.SameTeam(ClientId, i))
+						continue;
+					if(IsTeamPlayer(i) || (!IsWarPlayer(i) && GameClient()->m_aClients[i].m_Friend))
+						continue;
+					const CCharacterCore &TC = GameClient()->m_aClients[i].m_Predicted;
+					if(TC.m_Solo || TC.m_DeepFrozen)
+						continue;
+					int Tx = (int)std::floor(TC.m_Pos.x / 32.0f);
+					int Ty = (int)std::floor(TC.m_Pos.y / 32.0f);
+					int TFrz = 0;
+					bool TInFrz = false;
+					bool TFrozen = GetPlayerFreezeState(i, &TFrz, &TInFrz);
+					if(TFrozen)
+					{
+						bool OnLowerTarget = Geom.m_Shelf.Contains(Tx, Ty) || (Geom.m_Column.Contains(Tx, Ty) && TC.m_Vel.y > 2.0f);
+						if(OnLowerTarget && !m_aAiPlanner[Slot].IsSealedFreeze(Collision(), TC.m_Pos, TC.m_Vel))
+						{
+							if(BotChar.HookedPlayer() == i || TFrz < BestRoute2Frz)
+							{
+								BestRoute2Frz = (BotChar.HookedPlayer() == i) ? -1 : TFrz;
+								WbRoute2Target = i;
+							}
+						}
+						else if(Geom.m_Landing.Contains(Tx, Ty) || (Geom.m_Foot.Contains(Tx, Ty) && TC.m_Vel.y > 2.0f))
+						{
+							Route1 = true;
+						}
+					}
+					else if(Geom.m_Corridor.Contains(Tx, Ty))
+					{
+						vCorridor.push_back(i);
+					}
+					else if((Geom.m_Foot.Contains(Tx, Ty) || Geom.m_Passage.Contains(Tx, Ty)) && TC.m_Vel.y > 0.0f)
+					{
+						Route1 = true;
+					}
+					if(!Geom.m_Corridor.Contains(Tx, Ty) && (TC.HookedPlayer() == ClientId || BotChar.HookedPlayer() == i))
+						RopedWithNonCorridor = true;
+				}
+				if(Route1 && BotChar.HookedPlayer() != WbRoute2Target)
+					WbRoute2Target = -1;
+
+				vec2 HomePos((float)FirstSpot.x * 32.0f + 16.0f, (float)FirstSpot.y * 32.0f + 16.0f);
+				bool StepOffNeeded = false;
+				if(!RopedWithNonCorridor && !vCorridor.empty())
+				{
+					float BestCorDist = 373.0f;
+					bool HomeRope = false;
+					bool HomeNear = false;
+					for(int Cid : vCorridor)
+					{
+						vec2 Tp = GameClient()->m_aClients[Cid].m_Predicted.m_Pos;
+						float D = distance(BotChar.m_Pos, Tp);
+						if(D <= 372.0f && Collision()->IntersectLineTeleHook(BotChar.m_Pos, Tp, nullptr, nullptr) == 0 && D < BestCorDist)
+						{
+							BestCorDist = D;
+							WbCorridorTarget = Cid;
+						}
+						float Dh = distance(HomePos, Tp);
+						if(Dh <= 372.0f && Collision()->IntersectLineTeleHook(HomePos, Tp, nullptr, nullptr) == 0)
+							HomeRope = true;
+						else if(Dh <= 412.0f)
+							HomeNear = true;
+					}
+					StepOffNeeded = (HomeNear && !HomeRope);
+				}
+				if(WbRoute2Target >= 0)
+				{
+					WbHasGuardAnchor = true;
+					WbGuardAnchor = Geom.m_Job;
+				}
+				else if(StepOffNeeded)
+				{
+					WbHasGuardAnchor = true;
+					WbGuardAnchor = Geom.m_StepOff;
+				}
+			}
+		}
+	}
+
+	// 2. Exact 1-to-1 ddnet-ai pickTarget() (bot.ts:8602-8773)
+	const int PrevTargetCid = m_BlockTargetCid[Slot];
+	int BestCid = -1;
+	float BestScore = -1e9f;
+	bool KeepSettled = false;
+
+	const bool MeInWbHall = (WbSide != 0) && m_aAiPlanner[Slot].IsInWbHall(WbSide, BotChar.m_Pos);
+	bool RopeOnUs = false;
+	bool Hunted = false;
+	for(int k = 0; k < MAX_CLIENTS; ++k)
+	{
+		if(k == ClientId || !GameClient()->m_Snap.m_aCharacters[k].m_Active || GameClient()->m_aClients[k].m_Team == TEAM_SPECTATORS)
+			continue;
+		bool IsFriendly = (HasPartner && k == GuardClientId) || IsTeamPlayer(k) ||
+				  (LocalTeam > 0 && GameClient()->m_Teams.SameTeam(ClientId, k)) ||
+				  (!IsWarPlayer(k) && GameClient()->m_aClients[k].m_Friend);
+		if(IsFriendly)
+			continue;
+		const CCharacterCore &KC = GameClient()->m_aClients[k].m_Predicted;
+		if(KC.HookedPlayer() == ClientId)
+		{
+			RopeOnUs = true;
+			if(!GetPlayerFreezeState(k, nullptr, nullptr))
+				Hunted = true;
+		}
+		else if(!GetPlayerFreezeState(k, nullptr, nullptr) && m_aAiAtUsTick[Slot][k] > 0 && CurTick >= m_aAiAtUsTick[Slot][k] && (CurTick - m_aAiAtUsTick[Slot][k]) < 150)
+		{
+			Hunted = true;
+		}
+	}
 
 	for(int i = 0; i < MAX_CLIENTS; ++i)
 	{
@@ -5713,1052 +7003,421 @@ bool CArgon::ExecuteBlockerBot(CNetObj_PlayerInput *pInput, int ClientId, int Gu
 			continue;
 		if(GameClient()->m_aClients[i].m_Team == TEAM_SPECTATORS)
 			continue;
-		if(g_Config.m_ClArgonAimbotIgnoreFriends && GameClient()->m_aClients[i].m_Friend)
+		if(LocalTeam > 0 && GameClient()->m_Teams.SameTeam(ClientId, i))
+			continue;
+		if(IsTeamPlayer(i))
 			continue;
 
-		int LocalTeam = GameClient()->m_Teams.Team(GuardClientId);
-		if(LocalTeam > 0 && GameClient()->m_Teams.SameTeam(GuardClientId, i))
+		const bool IsWar = IsWarPlayer(i);
+		if(!IsWar && GameClient()->m_aClients[i].m_Friend)
 			continue;
 
-		const CCharacterCore &Other = GameClient()->m_aClients[i].m_Predicted;
-		float DistToGuard = HasPartner ? distance(Other.m_Pos, PartnerChar.m_Pos) : 1e9f;
-		float DistToBot = distance(Other.m_Pos, BotChar.m_Pos);
+		const CCharacterCore &TChar = GameClient()->m_aClients[i].m_Predicted;
+		if(TChar.m_Solo || TChar.m_DeepFrozen)
+			continue;
+		if(!IsWar && AwayInGame(i))
+			continue;
 
-		bool AttackingPartner = HasPartner && (Other.HookedPlayer() == GuardClientId ||
-			(DistToGuard < 95.0f && length(Other.m_Vel) > 0.4f));
-		bool AttackingBot = (Other.HookedPlayer() == ClientId ||
-			(DistToBot < 95.0f && length(Other.m_Vel) > 0.4f));
+		const float DistToBot = distance(BotChar.m_Pos, TChar.m_Pos);
+		const float DistToGuard = HasPartner ? distance(PartnerChar.m_Pos, TChar.m_Pos) : DistToBot;
+		const bool ThreateningGuard = HasPartner && (TChar.HookedPlayer() == GuardClientId || DistToGuard < 160.0f);
+		const bool AtUsMemory = (m_aAiAtUsTick[Slot][i] > 0) && (CurTick >= m_aAiAtUsTick[Slot][i]) && ((CurTick - m_aAiAtUsTick[Slot][i]) < 150);
+		const bool AtFriendMemory = (m_aAiAtFriendTick[Slot][i] > 0) && (CurTick >= m_aAiAtFriendTick[Slot][i]) && ((CurTick - m_aAiAtFriendTick[Slot][i]) < 150);
 
-		bool IsWar = IsWarPlayer(i);
-		bool IsAggressive = IsDummy ? (g_Config.m_ClArgonDummyBlockerAggressive || m_DummyBlockKeyHeld) : (g_Config.m_ClArgonBlockBot || m_MainBlockKeyHeld);
+		if(DistToBot > 1600.0f) // TARGET_MAX_PX = 1600
+			continue;
 
-		int OtherRemainingTicks = 0;
-		bool OtherInFreezeTile = false;
-		bool OtherFrozen = GetPlayerFreezeState(i, &OtherRemainingTicks, &OtherInFreezeTile);
-		int Priority = -1;
+		if(BodyguardOnly && GuardMode == 0 && !ThreateningGuard && TChar.HookedPlayer() != ClientId)
+			continue;
+		if(BodyguardOnly && GuardMode == 1 && DistToGuard > EngagementRadius && DistToBot > EngagementRadius && !ThreateningGuard)
+			continue;
 
-		int BlockingFriendId = GetFriendBlockingPlayer(i, Slot, ClientId, GuardClientId);
-		bool FriendIsBlocking = (BlockingFriendId >= 0);
-		bool FriendInDanger = false;
-		if(FriendIsBlocking)
+		bool InWb = false;
+		bool Counter = false;
+		bool LeashKept = false;
+		if(WbSide != 0)
 		{
-			const CCharacterCore &FChar = GameClient()->m_aClients[BlockingFriendId].m_Predicted;
-			int FRemainingTicks = 0;
-			bool FInPit = false;
-			bool FFrozen = GetPlayerFreezeState(BlockingFriendId, &FRemainingTicks, &FInPit);
-			bool FGrounded = (Collision()->CheckPoint(round_to_int(FChar.m_Pos.x), round_to_int(FChar.m_Pos.y + 16.0f)) != 0);
-			vec2 FFuture = FChar.m_Pos + FChar.m_Vel * 3.5f;
-			bool FFalling = !FGrounded && (IsFreezeAt(FFuture) || IsFreezeAt(FChar.m_Pos + vec2(0, 32.0f)));
-			bool EnemyHookingFriendDanger = (Other.HookedPlayer() == BlockingFriendId) && (FFalling || FChar.m_Pos.y > BotChar.m_Pos.y + 16.0f);
-			FriendInDanger = FFrozen || FFalling || EnemyHookingFriendDanger;
+			if(m_aAiPlanner[Slot].IsInAvoidBox(TChar.m_Pos))
+				continue;
+			bool InLeash = m_aAiPlanner[Slot].IsInWbLeash(WbSide, TChar.m_Pos);
+			if(!MeInWbHall)
+			{
+				if(!IsWar)
+					continue;
+			}
+			else
+			{
+				bool RopedWith = (TChar.HookedPlayer() == ClientId || BotChar.HookedPlayer() == i);
+				if(AtUsMemory && DistToBot <= 380.0f + 180.0f && !InLeash)
+					Counter = true;
+				if(!RopedWith && !IsWar && !Counter && i != WbCorridorTarget && !InLeash)
+					continue;
+			}
+			InWb = m_aAiPlanner[Slot].IsInWbZone(WbSide, TChar.m_Pos);
+		}
+		else if(IsFullMapMode && m_aAiPlanner[Slot].IsInAvoidBox(TChar.m_Pos))
+		{
+			continue;
 		}
 
-		// ANTI-UNFREEZE / RESCUE DENIAL (Муха / Pro blocker mechanic):
-		// Detect if an unfrozen enemy is rushing towards an enemy frozen in freeze to unfreeze them!
-		bool RescuingFrozenTeammate = false;
-		if(!OtherFrozen)
+		// Exact ddnet-ai settled/sealed/finishing target check (bot.ts:8700-8728)
+		int EnFrzTicks = 0;
+		bool EnInFrz = false;
+		const bool EnFrozen = GetPlayerFreezeState(i, &EnFrzTicks, &EnInFrz);
+		const int FrozenFor = (EnFrozen && m_aAiFrozenSinceTick[Slot][i] >= 0 && CurTick >= m_aAiFrozenSinceTick[Slot][i]) ? (CurTick - m_aAiFrozenSinceTick[Slot][i]) : 0;
+		const bool RopedTarget = (TChar.HookedPlayer() == ClientId || BotChar.HookedPlayer() == i);
+		const bool Sealed = !RopedTarget && (i != WbCorridorTarget) && EnFrozen && m_aAiPlanner[Slot].IsSealedFreeze(Collision(), TChar.m_Pos, TChar.m_Vel);
+		const bool Finishing = EnFrozen && !Sealed && (i == PrevTargetCid) && FrozenFor <= 150 && m_aAiPlanner[Slot].IsNearFreeze(Collision(), TChar.m_Pos);
+		const bool Settled = EnFrozen && (Sealed || (!Finishing && FrozenFor > 30 && !RopedTarget));
+		if(Settled)
 		{
-			for(int f = 0; f < MAX_CLIENTS; ++f)
+			if(i == PrevTargetCid && !LeashKept)
+				KeepSettled = true;
+			continue;
+		}
+
+		const bool OutOfReach = (DistToBot >= 420.0f) && !IsWar && !RopedTarget && (i != WbCorridorTarget) &&
+					(Collision()->IntersectLine(BotChar.m_Pos, TChar.m_Pos, nullptr, nullptr) != 0);
+
+		float Score = 0.0f;
+		if(IsWar)
+			Score += 900.0f;
+		if(TChar.HookedPlayer() == ClientId)
+			Score += 1000.0f;
+		if(BotChar.HookedPlayer() == i)
+			Score += 800.0f;
+		if(Finishing && DistToBot < 320.0f && !Hunted)
+			Score += 600.0f; // FINISH_BLOCK_SCORE
+
+		const int EnAttackTick = GameClient()->m_Snap.m_aCharacters[i].m_Cur.m_AttackTick;
+		if(EnAttackTick > 0 && GameTickNow >= EnAttackTick && (GameTickNow - EnAttackTick) < 150 && DistToBot < 500.0f)
+			Score += 500.0f; // AGGRESSOR_MEMORY_TICKS
+		if(AtFriendMemory)
+			Score += 450.0f; // AT_FRIEND_SCORE
+		if(!RopeOnUs && HasPartner && TChar.HookedPlayer() == GuardClientId)
+			Score += 700.0f; // PARTNER_ROPED_SCORE
+
+		const float PrevDist = m_aAiLastSeenDist[Slot][i];
+		if(PrevDist >= 0.0f && DistToBot < PrevDist - 1.0f)
+			Score += 200.0f;
+		m_aAiLastSeenDist[Slot][i] = DistToBot;
+
+		if(i == PrevTargetCid)
+		{
+			const float Hold = 400.0f; // TARGET_HOLD_SCORE
+			Score += (DistToBot <= 420.0f) ? Hold : Hold * std::max(0.0f, 1.0f - (DistToBot - 420.0f) / 400.0f);
+		}
+		Score -= DistToBot * 0.25f; // TARGET_DIST_WEIGHT
+		if(OutOfReach)
+			Score -= 700.0f; // OUT_OF_REACH_SCORE
+		if(InWb)
+			Score += 300.0f; // WB_ZONE_SCORE
+		if(WbSide != 0 && (i == WbCorridorTarget || i == WbRoute2Target))
+			Score += 5000.0f; // WB_CORRIDOR_SCORE
+
+		if(Score > BestScore)
+		{
+			BestScore = Score;
+			BestCid = i;
+		}
+	}
+	if(BestCid < 0 && KeepSettled)
+		BestCid = PrevTargetCid;
+
+	// 3. No enemy in range -> WB Guard Spot Wander(still) / FullMap gameSpot roam + Wander / Bodyguard follow
+	if(BestCid < 0)
+	{
+		m_BlockTargetCid[Slot] = -1;
+		m_BlockAggroTimer[Slot] = 0;
+		m_vBlockPath[Slot].clear();
+
+		// WB Watch Idle: use wbGuard anchor or lower-role spot, walk if >40px away, else ddnet-ai wander(still) + Guard()!
+		if(WbSide != 0)
+		{
+			const SArgonWbSide &Side = m_aAiPlanner[Slot].GetWbSide(WbSide);
+			vec2 SpotPos = BotChar.m_Pos;
+			if(WbHasGuardAnchor)
 			{
-				if(f == i || !GameClient()->m_Snap.m_aCharacters[f].m_Active)
-					continue;
-				if(f == ClientId || (HasPartner && f == GuardClientId))
-					continue;
-				if(IsFreezeAt(GameClient()->m_aClients[f].m_RenderPos))
+				SpotPos = vec2((float)WbGuardAnchor.x * 32.0f + 16.0f, (float)WbGuardAnchor.y * 32.0f + 16.0f);
+			}
+			else if(!Side.m_vSpots.empty())
+			{
+				size_t StartIdx = (WbLowerRole && Side.m_vSpots.size() > 1) ? 1 : 0;
+				ivec2 PickSpot = Side.m_vSpots[StartIdx];
+				for(size_t si = StartIdx; si < Side.m_vSpots.size(); si++)
 				{
-					float DistToFrozen = distance(Other.m_Pos, GameClient()->m_aClients[f].m_RenderPos);
-					if(DistToFrozen < 260.0f)
+					const ivec2 &Sp = Side.m_vSpots[si];
+					bool Taken = false;
+					for(int f = 0; f < MAX_CLIENTS; ++f)
 					{
-						vec2 DirToFrozen = GameClient()->m_aClients[f].m_RenderPos - Other.m_Pos;
-						if(length(DirToFrozen) > 1.0f && dot(Other.m_Vel, normalize(DirToFrozen)) > 0.4f)
+						if(f == ClientId || !GameClient()->m_Snap.m_aCharacters[f].m_Active || GameClient()->m_aClients[f].m_Team == TEAM_SPECTATORS)
+							continue;
+						const CCharacterCore &FC = GameClient()->m_aClients[f].m_Predicted;
+						if(std::abs((int)std::floor(FC.m_Pos.x / 32.0f) - Sp.x) <= 1 && std::abs((int)std::floor(FC.m_Pos.y / 32.0f) - Sp.y) <= 1)
 						{
-							RescuingFrozenTeammate = true;
+							Taken = true;
 							break;
 						}
 					}
-				}
-			}
-		}
-
-		if(Other.HookedPlayer() == ClientId || (HasPartner && Other.HookedPlayer() == GuardClientId))
-			Priority = 5; // Actively hooking us or partner: top mortal danger!
-		else if(FriendInDanger)
-			Priority = 4; // Friend in danger / falling / frozen while blocking: top rescue priority!
-		else if(FriendIsBlocking)
-		{
-			// Friend is blocking this enemy 1v1 and has it handled!
-			// DO NOT STEAL OR CROWD THE FIGHT! Low priority so bot attacks other enemies if any exist.
-			Priority = 0;
-		}
-		else if(RescuingFrozenTeammate && (DistToGuard < EngagementRadius || DistToBot < EngagementRadius))
-			Priority = 4; // ANTI-UNFREEZE INTERCEPT: block enemy from rescuing their frozen teammate!
-		else if((AttackingBot || AttackingPartner) && !OtherFrozen)
-			Priority = 4;
-		else if(BothBlocking && i == PartnerTarget && !OtherInFreezeTile)
-			Priority = 3; // 2v1 FOCUS FIRE on the same target (even if temporarily frozen on land, push them together!)
-		else if(OtherFrozen && !OtherInFreezeTile && (DistToGuard < EngagementRadius || DistToBot < EngagementRadius))
-			Priority = 2; // Temporarily frozen on safe land: high priority to body-push / hook into freeze pit before they unfreeze!
-		else if(IsWar && !OtherInFreezeTile && (DistToGuard < EngagementRadius || DistToBot < EngagementRadius))
-			Priority = 2;
-		else if(IsAggressive && !OtherInFreezeTile && (DistToGuard < EngagementRadius || DistToBot < EngagementRadius))
-			Priority = 1;
-		else if(IsAggressive && OtherInFreezeTile && (DistToGuard < EngagementRadius || DistToBot < EngagementRadius))
-			Priority = 0; // Frozen enemy in pit: low priority if active threats exist
-
-		if(Priority >= 0)
-		{
-			float CmpDist = (HasPartner && IsDummy) ? std::min(DistToGuard, DistToBot) : DistToBot;
-			if(Priority > BestPriority || (Priority == BestPriority && CmpDist < BestDist))
-			{
-				BestPriority = Priority;
-				BestTarget = i;
-				BestDist = CmpDist;
-			}
-		}
-	}
-
-	if(BestTarget >= 0)
-	{
-		m_BlockTargetCid[Slot] = BestTarget;
-		m_BlockAggroTimer[Slot] = 220; // Maintain engagement
-		m_BlockCelebrating[Slot] = false;
-	}
-
-	if(m_BlockAggroTimer[Slot] > 0)
-		m_BlockAggroTimer[Slot]--;
-
-	if(m_BlockTargetCid[Slot] < 0 || m_BlockAggroTimer[Slot] <= 0)
-	{
-		return HoldGuardPosition();
-	}
-
-	// Validate target
-	int TargetCid = m_BlockTargetCid[Slot];
-	if(!GameClient()->m_Snap.m_aCharacters[TargetCid].m_Active || GameClient()->m_aClients[TargetCid].m_Team == TEAM_SPECTATORS)
-	{
-		return HoldGuardPosition();
-	}
-
-	const CCharacterCore &TargetChar = GameClient()->m_aClients[TargetCid].m_Predicted;
-	float DistToTarget = distance(BotChar.m_Pos, TargetChar.m_Pos);
-	float DistTargetToGuard = HasPartner ? distance(TargetChar.m_Pos, PartnerChar.m_Pos) : 1e9f;
-	if((!HasPartner || DistTargetToGuard > EngagementRadius + 220.0f) && DistToTarget > EngagementRadius + 220.0f)
-	{
-		return HoldGuardPosition();
-	}
-
-	// =========================================================================
-	// 1. SELF-PRESERVATION & ANTI-PIT EMERGENCY RECOVERY
-	// If the bot gets knocked off the platform into the air above freeze,
-	// immediately hook the nearest safe ceiling/wall to recover back to safety!
-	// =========================================================================
-	bool BotGrounded = (Collision()->CheckPoint(round_to_int(BotChar.m_Pos.x), round_to_int(BotChar.m_Pos.y + 16.0f)) != 0);
-	vec2 BotFuturePos = BotChar.m_Pos + BotChar.m_Vel * 3.5f;
-	bool BotInFallDanger = (!BotGrounded && (IsFreezeAt(BotFuturePos) || IsFreezeAt(BotChar.m_Pos + vec2(0, 32.0f)) || IsFreezeAt(BotChar.m_Pos + vec2(0, 48.0f))));
-
-	if(BotInFallDanger)
-	{
-		vec2 BestAnchor(0, 0);
-		float BestAnchorDist = 1e9f;
-		for(float Angle = -3.14159f; Angle <= 0.05f; Angle += 0.15f)
-		{
-			vec2 Dir(std::cos(Angle) * 360.0f, std::sin(Angle) * 360.0f);
-			vec2 HitTile, HitPos;
-			if(Collision()->IntersectLine(BotChar.m_Pos, BotChar.m_Pos + Dir, &HitTile, &HitPos))
-			{
-				if(!IsFreezeAt(HitPos) && !CheckFreezePath(BotChar.m_Pos, HitPos))
-				{
-					float d = distance(BotChar.m_Pos, HitPos);
-					if(d < BestAnchorDist && HitPos.y < BotChar.m_Pos.y + 8.0f)
+					if(!Taken)
 					{
-						BestAnchorDist = d;
-						BestAnchor = HitPos;
-					}
-				}
-			}
-		}
-
-		if(BestAnchorDist < 360.0f)
-		{
-			vec2 HookToSafe = BestAnchor - BotChar.m_Pos;
-			pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-			pInput->m_TargetX = round_to_int(HookToSafe.x);
-			pInput->m_TargetY = round_to_int(HookToSafe.y);
-			pInput->m_Hook = 1;
-			pInput->m_Jump = 1;
-			pInput->m_Direction = (HookToSafe.x > 8.0f) ? 1 : ((HookToSafe.x < -8.0f) ? -1 : 0);
-			ApplyAvoidFreeze(BotChar, pInput, false);
-			return true;
-		}
-	}
-
-	// =========================================================================
-	// 1.5. FRIEND-BLOCK RESPECT & OCCASIONAL ASSIST SYSTEM
-	// If a friend is actively blocking this target and target is NOT in a pit:
-	// - DO NOT INTERFERE: hold a perimeter (~180-260px), step back if too close (<150px),
-	//   do NOT hook the opponent, do NOT swing hammer into the duel!
-	// - RESCUE: if friend gets frozen, falling into freeze, or hooked into danger, rescue them!
-	// - RARE ASSIST: occasionally (once per ~9s) if enemy tries to jump past or friend
-	//   is struggling, give a brief 0.3s hook assist towards freeze, then back off!
-	// =========================================================================
-	int BlockingFriendId = GetFriendBlockingPlayer(TargetCid, Slot, ClientId, GuardClientId);
-	bool FriendIsBlockingTarget = (BlockingFriendId >= 0);
-
-	if(FriendIsBlockingTarget)
-	{
-		int TargetRemainingTicks = 0;
-		bool TargetInPit = false;
-		GetPlayerFreezeState(TargetCid, &TargetRemainingTicks, &TargetInPit);
-
-		// If target is already inside permanent freeze pit, let Section 2A guard the pit
-		if(!TargetInPit)
-		{
-			const CCharacterCore &FriendChar = GameClient()->m_aClients[BlockingFriendId].m_Predicted;
-			float DistToFriend = distance(BotChar.m_Pos, FriendChar.m_Pos);
-
-			int FriendRemainingTicks = 0;
-			bool FriendInPitTile = false;
-			bool FriendFrozen = GetPlayerFreezeState(BlockingFriendId, &FriendRemainingTicks, &FriendInPitTile);
-			bool FriendGrounded = (Collision()->CheckPoint(round_to_int(FriendChar.m_Pos.x), round_to_int(FriendChar.m_Pos.y + 16.0f)) != 0);
-			vec2 FriendFuture = FriendChar.m_Pos + FriendChar.m_Vel * 3.5f;
-			bool FriendFallingToFreeze = !FriendGrounded && (IsFreezeAt(FriendFuture) || IsFreezeAt(FriendChar.m_Pos + vec2(0, 32.0f)));
-			bool EnemyHookingFriendDanger = (TargetChar.HookedPlayer() == BlockingFriendId) && (FriendFallingToFreeze || FriendChar.m_Pos.y > BotChar.m_Pos.y + 16.0f);
-
-			// A. CRITICAL RESCUE: Friend is in danger!
-			if(FriendFrozen || FriendFallingToFreeze || EnemyHookingFriendDanger)
-			{
-				pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-				if(FriendFrozen && DistToFriend < 95.0f && !IsFreezeAt(BotChar.m_Pos) && !BotChar.m_HammerHitDisabled)
-				{
-					// Hammer unfreeze friend!
-					vec2 UnfreezeAim = FriendChar.m_Pos - BotChar.m_Pos;
-					pInput->m_TargetX = round_to_int(UnfreezeAim.x * 200.0f);
-					pInput->m_TargetY = round_to_int(UnfreezeAim.y * 200.0f);
-					pInput->m_Fire = (pInput->m_Fire + 1) | 1;
-					pInput->m_Hook = 0;
-				}
-				else if(FriendFallingToFreeze || FriendFrozen)
-				{
-					// Hook friend to safety!
-					pInput->m_Fire = 0;
-					vec2 HookAim = FriendChar.m_Pos - BotChar.m_Pos;
-					pInput->m_TargetX = round_to_int(HookAim.x);
-					pInput->m_TargetY = round_to_int(HookAim.y);
-					pInput->m_Hook = 1;
-
-					vec2 SafePull = BotChar.m_Pos - FriendChar.m_Pos;
-					pInput->m_Direction = (SafePull.x > 8.0f) ? 1 : ((SafePull.x < -8.0f) ? -1 : 0);
-					pInput->m_Jump = 1;
-				}
-				else if(EnemyHookingFriendDanger && DistToTarget < 95.0f && !BotChar.m_HammerHitDisabled)
-				{
-					// Break enemy's hook with hammer!
-					vec2 HammerAim = TargetChar.m_Pos - BotChar.m_Pos;
-					pInput->m_TargetX = round_to_int(HammerAim.x * 200.0f);
-					pInput->m_TargetY = round_to_int(HammerAim.y * 200.0f);
-					pInput->m_Fire = (pInput->m_Fire + 1) | 1;
-					pInput->m_Hook = 0;
-				}
-
-				ApplyAvoidFreeze(BotChar, pInput, false);
-				return true;
-			}
-
-			// B. RARE ASSIST: Occasional clutch help on cooldown
-			if(m_BlockFriendAssistTicks[Slot] > 0)
-			{
-				m_BlockFriendAssistTicks[Slot]--;
-				pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-				pInput->m_Fire = 0;
-
-				vec2 FreezePos = FindClosestFreeze(TargetChar.m_Pos, 28.0f);
-				vec2 HookAim = TargetChar.m_Pos - BotChar.m_Pos;
-				pInput->m_TargetX = round_to_int(HookAim.x);
-				pInput->m_TargetY = round_to_int(HookAim.y);
-				pInput->m_Hook = 1;
-
-				int PullDir = (FreezePos.x > TargetChar.m_Pos.x) ? 1 : -1;
-				pInput->m_Direction = PullDir;
-				pInput->m_Jump = 0;
-
-				if(m_BlockFriendAssistTicks[Slot] == 0)
-				{
-					pInput->m_Hook = 0;
-					m_BlockFriendAssistCooldown[Slot] = 450; // 9 seconds cooldown
-				}
-
-				ApplyAvoidFreeze(BotChar, pInput, false);
-				return true;
-			}
-			else if(m_BlockFriendAssistCooldown[Slot] <= 0)
-			{
-				bool EnemyEscaping = (TargetChar.m_Vel.y < -1.0f);
-				bool FriendPulling = (FriendChar.HookedPlayer() == TargetCid);
-
-				if((EnemyEscaping || FriendPulling) && DistToTarget < 320.0f)
-				{
-					m_BlockFriendAssistTicks[Slot] = 16;
-					m_BlockFriendAssistCooldown[Slot] = 450;
-
-					pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-					pInput->m_Fire = 0;
-					vec2 HookAim = TargetChar.m_Pos - BotChar.m_Pos;
-					pInput->m_TargetX = round_to_int(HookAim.x);
-					pInput->m_TargetY = round_to_int(HookAim.y);
-					pInput->m_Hook = 1;
-
-					ApplyAvoidFreeze(BotChar, pInput, false);
-					return true;
-				}
-			}
-
-			// C. DO NOT INTERFERE: Respectful observation perimeter (~180-260px)
-			pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-			pInput->m_Hook = 0; // NEVER hook
-			pInput->m_Fire = 0; // NEVER hammer
-
-			vec2 LookAt = TargetChar.m_Pos - BotChar.m_Pos;
-			pInput->m_TargetX = round_to_int(LookAt.x);
-			pInput->m_TargetY = round_to_int(LookAt.y);
-
-			if(DistToFriend < 150.0f || DistToTarget < 150.0f)
-			{
-				// Step away to give friend space
-				pInput->m_Direction = (BotChar.m_Pos.x < FriendChar.m_Pos.x) ? -1 : 1;
-				pInput->m_Jump = 0;
-			}
-			else if(DistToFriend > 320.0f)
-			{
-				// Approach perimeter
-				pInput->m_Direction = (FriendChar.m_Pos.x > BotChar.m_Pos.x) ? 1 : -1;
-				pInput->m_Jump = (Collision()->CheckPoint(round_to_int(BotChar.m_Pos.x + pInput->m_Direction * 20.0f), round_to_int(BotChar.m_Pos.y)) != 0) ? 1 : 0;
-			}
-			else
-			{
-				// Hold perimeter
-				pInput->m_Direction = 0;
-				pInput->m_Jump = 0;
-			}
-
-			ApplyAvoidFreeze(BotChar, pInput, false);
-			return true;
-		}
-	}
-
-	// =========================================================================
-	// 2. PIT GUARDING & TEMPORARY FREEZE HANDLING
-	// =========================================================================
-	int TargetRemainingFreezeTicks = 0;
-	bool TargetInsideFreezeTile = false;
-	bool TargetFrozen = GetPlayerFreezeState(TargetCid, &TargetRemainingFreezeTicks, &TargetInsideFreezeTile);
-
-	// -------------------------------------------------------------------------
-	// 2A. PIT GUARDING & COOPERATIVE EDGE BODYBLOCK (Target is in Freeze Pit)
-	// Opponents inside permanent freeze pit stay incapacitated.
-	// Both bots occupy the safe ledge to form an impenetrable double-wall!
-	// If victim tries to jump up, whichever bot is in reach smashes them down!
-	// -------------------------------------------------------------------------
-	if(TargetFrozen && TargetInsideFreezeTile)
-	{
-		pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-		pInput->m_Hook = 0; // Never hook victim out of the freeze pit!
-
-		// Only swing hammer if victim is actively airborne and jumping upwards out of pit
-		bool TargetJumpingOut = (TargetChar.m_Vel.y < -0.8f) && !IsFreezeAt(TargetChar.m_Pos + TargetChar.m_Vel * 3.0f);
-		if(TargetJumpingOut && DistToTarget < 95.0f && !BotChar.m_HammerHitDisabled)
-		{
-			// Smash them back down into the freeze pit!
-			vec2 DownAim = TargetChar.m_Pos - BotChar.m_Pos;
-			pInput->m_TargetX = round_to_int(DownAim.x * 200.0f);
-			pInput->m_TargetY = round_to_int(DownAim.y * 200.0f);
-			pInput->m_Fire = (pInput->m_Fire + 1) | 1;
-		}
-		else
-		{
-			pInput->m_Fire = 0; // DO NOT hammer resting victims in pit!
-			vec2 LookAt = TargetChar.m_Pos - BotChar.m_Pos;
-			pInput->m_TargetX = round_to_int(LookAt.x);
-			pInput->m_TargetY = round_to_int(LookAt.y);
-		}
-
-		// Double-wall bodyblock positioning:
-		// Stand side-by-side on the edge overlooking the pit
-		float WallOffsetX = 0.0f;
-		if(BothBlocking)
-		{
-			bool BotIsLeft = (BotChar.m_Pos.x <= PartnerChar.m_Pos.x);
-			WallOffsetX = BotIsLeft ? -15.0f : 15.0f;
-		}
-
-		float EdgeDeltaX = (TargetChar.m_Pos.x + WallOffsetX) - BotChar.m_Pos.x;
-		if(EdgeDeltaX > 10.0f)
-			pInput->m_Direction = 1;
-		else if(EdgeDeltaX < -10.0f)
-			pInput->m_Direction = -1;
-		else
-			pInput->m_Direction = 0;
-
-		// Precision edge guard: stop right on the safe tile edge (18px margin)
-		if(pInput->m_Direction != 0)
-		{
-			vec2 FrontStep = BotChar.m_Pos + vec2(pInput->m_Direction * 18.0f, 0.0f);
-			vec2 FloorStep = BotChar.m_Pos + vec2(pInput->m_Direction * 18.0f, 20.0f);
-			if(IsFreezeAt(FrontStep) || (IsFreezeAt(FloorStep) && !Collision()->CheckPoint(round_to_int(FloorStep.x), round_to_int(FloorStep.y))))
-			{
-				pInput->m_Direction = 0;
-			}
-		}
-
-		ApplyAvoidFreeze(BotChar, pInput, false);
-		return true;
-	}
-
-	// -------------------------------------------------------------------------
-	// 2B. TEMPORARY FREEZE ON DRY LAND / SAFE GROUND
-	// - STRICT RULE: NEVER swing hammer on land! (Hammer instantly breaks freeze!)
-	// - Locate closest permanent freeze pit.
-	// - If Behind Target (relative to freeze pit):
-	//     Body-Push (бодипуш): walk continuously into the frozen enemy towards
-	//     the pit until they drop over the ledge into permanent freeze!
-	//     Hook is 0 so we don't pull them backwards.
-	// - If In Front of Target (between target and freeze pit):
-	//     Hook-Pull: hook and drag them towards the pit!
-	// - Duo Coordination:
-	//     One bot pushes from behind, partner hooks/pulls from the pit edge!
-	// -------------------------------------------------------------------------
-	bool TargetInTempFreeze = (TargetFrozen || (TargetChar.m_FreezeStart > 0) || (TargetChar.m_FreezeEnd > 0) || TargetChar.m_IsInFreeze || IsFreezeAt(TargetChar.m_Pos)) && !TargetInsideFreezeTile;
-	if(TargetInTempFreeze)
-	{
-		bool HasLoSToTarget = (Collision()->IntersectLine(BotChar.m_Pos, TargetChar.m_Pos, nullptr, nullptr) == 0) &&
-			!CheckFreezePath(BotChar.m_Pos, TargetChar.m_Pos);
-
-		if(HasLoSToTarget && DistToTarget <= 380.0f)
-		{
-			pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-			pInput->m_Fire = 0; // STRICT ZERO: NEVER hammer frozen enemies on land!
-
-			// Find closest permanent freeze pit
-			const CBlockManeuver *pLearned = FindBestLearnedManeuver(TargetChar.m_Pos, 350.0f);
-			vec2 FreezePos;
-			if(pLearned)
-				FreezePos = pLearned->m_FreezePos;
-			else
-				FreezePos = FindClosestFreeze(TargetChar.m_Pos, 28.0f);
-
-			if(distance(FreezePos, TargetChar.m_Pos) < 2.0f)
-				FreezePos = FindClosestFreeze(BotChar.m_Pos, 28.0f);
-
-			float DxToFreeze = FreezePos.x - TargetChar.m_Pos.x;
-			int PushDir = (fabsf(DxToFreeze) >= 4.0f) ? ((DxToFreeze > 0.0f) ? 1 : -1) : ((TargetChar.m_Pos.x >= BotChar.m_Pos.x) ? 1 : -1);
-
-			// Check if bot is behind target relative to the freeze pit
-			bool BotIsBehindTarget = (PushDir > 0 && BotChar.m_Pos.x <= TargetChar.m_Pos.x + 8.0f) ||
-			                         (PushDir < 0 && BotChar.m_Pos.x >= TargetChar.m_Pos.x - 8.0f);
-
-			bool StanceBulldozer = BotIsBehindTarget;
-			if(BothBlocking && m_BlockTargetCid[PartnerSlot] == TargetCid)
-			{
-				float MyDistFreeze = distance(BotChar.m_Pos, FreezePos);
-				float PartnerDistFreeze = distance(PartnerChar.m_Pos, FreezePos);
-				if(MyDistFreeze > PartnerDistFreeze + 16.0f)
-					StanceBulldozer = true; // Bot further from freeze pushes from behind
-				else if(MyDistFreeze < PartnerDistFreeze - 16.0f)
-					StanceBulldozer = false; // Bot closer to freeze pulls from front
-			}
-
-			// Don't interfere if main player is right next to frozen target
-			if(IsDummy && HasPartner && distance(PartnerChar.m_Pos, TargetChar.m_Pos) < 100.0f && distance(BotChar.m_Pos, PartnerChar.m_Pos) < 95.0f)
-			{
-				pInput->m_Direction = (BotChar.m_Pos.x < PartnerChar.m_Pos.x) ? -1 : 1;
-				pInput->m_Jump = 0;
-				pInput->m_Hook = 0;
-				ApplyAvoidFreeze(BotChar, pInput, false);
-				return true;
-			}
-
-			if(StanceBulldozer)
-			{
-				// =============================================================
-				// BULLDOZER STANCE: BODY-PUSH (Бодипуш физикой)
-				// =============================================================
-				pInput->m_Hook = 0; // NEVER hook backwards!
-				pInput->m_Direction = PushDir;
-
-				vec2 AimAtTarget = TargetChar.m_Pos - BotChar.m_Pos;
-				pInput->m_TargetX = round_to_int(AimAtTarget.x);
-				pInput->m_TargetY = round_to_int(AimAtTarget.y);
-
-				bool ObstacleAhead = Collision()->CheckPoint(round_to_int(BotChar.m_Pos.x + PushDir * 20.0f), round_to_int(BotChar.m_Pos.y)) != 0;
-				bool TargetAbove = (TargetChar.m_Pos.y < BotChar.m_Pos.y - 6.0f);
-				bool AgainstTarget = (fabsf(BotChar.m_Pos.x - TargetChar.m_Pos.x) < 32.0f);
-
-				if(ObstacleAhead || TargetAbove || (AgainstTarget && TargetChar.m_Pos.y < BotChar.m_Pos.y))
-					pInput->m_Jump = 1;
-				else
-					pInput->m_Jump = 0;
-			}
-			else
-			{
-				// =============================================================
-				// FINISHER STANCE: HOOK + PHYSICS ARC-FLING TOWARDS FREEZE PIT
-				// =============================================================
-				vec2 AimAtTarget = TargetChar.m_Pos - BotChar.m_Pos;
-				pInput->m_TargetX = round_to_int(AimAtTarget.x);
-				pInput->m_TargetY = round_to_int(AimAtTarget.y);
-
-				// Check if enemy is already flying into freeze: release hook so we don't hold them back!
-				vec2 EnemyFuture = TargetChar.m_Pos + TargetChar.m_Vel * 3.0f;
-				bool EnemyFlyingToFreeze = IsFreezeAt(EnemyFuture) ||
-					(TargetChar.m_Vel.x * PushDir > 1.2f && fabsf(TargetChar.m_Pos.x - FreezePos.x) < 64.0f);
-
-				if(EnemyFlyingToFreeze)
-				{
-					// Release hook to let inertia carry them into the pit!
-					pInput->m_Hook = 0;
-					pInput->m_Direction = 0;
-					pInput->m_Jump = 0;
-				}
-				else if(DistToTarget > 55.0f)
-				{
-					// Hook victim and pull towards freeze pit
-					pInput->m_Hook = 1;
-					float DistToFreeze = distance(BotChar.m_Pos, FreezePos);
-					if(DistToFreeze > 40.0f)
-						pInput->m_Direction = PushDir;
-					else
-						pInput->m_Direction = 0;
-
-					// Jump-whip arc fling: when enemy is airborne or reeling in close, jump!
-					if(DistToTarget < 170.0f)
-						pInput->m_Jump = 1;
-					else
-						pInput->m_Jump = 0;
-				}
-				else
-				{
-					// Reeled very close: jump over enemy towards their back and body-push into pit!
-					pInput->m_Hook = 0;
-					pInput->m_Direction = -PushDir;
-					pInput->m_Jump = 1;
-				}
-			}
-
-			ApplyAvoidFreeze(BotChar, pInput, false);
-			return true;
-		}
-		// If !HasLoSToTarget or DistToTarget > 360.0f:
-		// Fall through to Section 3 (Pathfinding), which will navigate bot to target with m_Fire = 0!
-	}
-
-	// =========================================================================
-	// 3. NAVIGATION & PATHFINDING (When separated by walls or long distance)
-	// =========================================================================
-	bool HasLoS = (Collision()->IntersectLine(BotChar.m_Pos, TargetChar.m_Pos, nullptr, nullptr) == 0) &&
-		!CheckFreezePath(BotChar.m_Pos, TargetChar.m_Pos);
-
-	if(!HasLoS || DistToTarget > 360.0f)
-	{
-		pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-
-		if(m_BlockPathUpdateTimer[Slot] > 0)
-			m_BlockPathUpdateTimer[Slot]--;
-
-		if(m_BlockPathUpdateTimer[Slot] == 0 || m_vBlockPath[Slot].empty() || distance(TargetChar.m_Pos, m_BlockPathTarget[Slot]) > 48.0f)
-		{
-			m_BlockPathUpdateTimer[Slot] = 14;
-			m_BlockPathTarget[Slot] = TargetChar.m_Pos;
-			FindPathAStar(BotChar.m_Pos, TargetChar.m_Pos, m_vBlockPath[Slot]);
-		}
-
-		if(m_vBlockPath[Slot].empty())
-		{
-			pInput->m_Direction = 0;
-			pInput->m_Jump = 0;
-			pInput->m_Hook = 0;
-			ApplyAvoidFreeze(BotChar, pInput, false);
-			return true;
-		}
-
-		while(!m_vBlockPath[Slot].empty() && distance(BotChar.m_Pos, m_vBlockPath[Slot][0]) < 26.0f)
-		{
-			m_vBlockPath[Slot].erase(m_vBlockPath[Slot].begin());
-		}
-
-		if(!m_vBlockPath[Slot].empty())
-		{
-			vec2 NextWp = m_vBlockPath[Slot][0];
-			vec2 MoveDelta = NextWp - BotChar.m_Pos;
-
-			if(MoveDelta.x > 8.0f)
-				pInput->m_Direction = 1;
-			else if(MoveDelta.x < -8.0f)
-				pInput->m_Direction = -1;
-			else
-				pInput->m_Direction = 0;
-
-			bool NeedsJump = (MoveDelta.y < -16.0f) ||
-				Collision()->CheckPoint(round_to_int(BotChar.m_Pos.x + pInput->m_Direction * 20.0f), round_to_int(BotChar.m_Pos.y));
-
-			if(pInput->m_Direction != 0 && HazardWithinPx(BotChar.m_Pos, pInput->m_Direction, 64.0f))
-				NeedsJump = true;
-
-			static int s_BlockJumpRelease = 0;
-			if(NeedsJump)
-			{
-				s_BlockJumpRelease = (s_BlockJumpRelease + 1) % 4;
-				pInput->m_Jump = (s_BlockJumpRelease != 0) ? 1 : 0;
-			}
-			else
-			{
-				pInput->m_Jump = 0;
-				s_BlockJumpRelease = 0;
-			}
-
-			// Ceiling climb
-			if(MoveDelta.y < -40.0f)
-			{
-				vec2 CeilingTile, CeilingHit;
-				if(Collision()->IntersectLine(BotChar.m_Pos, BotChar.m_Pos + vec2(0.0f, -340.0f), &CeilingTile, &CeilingHit))
-				{
-					pInput->m_TargetX = 0;
-					pInput->m_TargetY = -200;
-					pInput->m_Hook = 1;
-				}
-			}
-		}
-
-		ApplyAvoidFreeze(BotChar, pInput, false);
-		return true;
-	}
-
-	// =========================================================================
-	// 4. ACTIVE COMBAT ENGINE & DUO TEAMWORK
-	// True DDNet Block Duo Combat:
-	// - Permanent Hammer in hand (Zero weapon-swap delay)
-	// - Dual-Hook lock when both bots target same enemy (2x tensile force)
-	// - Pincer/Sandwich attack: Finisher at pit edge, Driver behind enemy
-	// - Synchronized Relay Hammer: Hook released when partner or bot strikes
-	// - Anti-Pull Defense: Counter-strafe and jump when enemy hooks bot or partner
-	// - Centrifugal Jump-Whip Arc Fling: Whip enemy over bot into freeze pit
-	// =========================================================================
-
-	// Destination freeze tile
-	const CBlockManeuver *pLearned = FindBestLearnedManeuver(TargetChar.m_Pos, 350.0f);
-	vec2 FreezePos;
-	if(pLearned)
-		FreezePos = pLearned->m_FreezePos;
-	else if(g_Config.m_ClArgonDummyBlockerPushFreeze)
-		FreezePos = FindClosestFreeze(TargetChar.m_Pos, 18.0f);
-	else
-		FreezePos = TargetChar.m_Pos;
-
-	vec2 PushToFreeze = normalize(FreezePos - TargetChar.m_Pos);
-
-	// Weapon is PERMANENTLY Hammer in combat!
-	pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-
-	// Check hook states
-	bool EnemyHookingBot = (TargetChar.HookedPlayer() == ClientId);
-	bool EnemyHookingPartner = HasPartner && (TargetChar.HookedPlayer() == GuardClientId);
-	bool BotHookingEnemy = (BotChar.HookedPlayer() == TargetCid);
-	bool PartnerHookingEnemy = HasPartner && (PartnerChar.HookedPlayer() == TargetCid);
-
-	if(BotHookingEnemy)
-	{
-		if(m_BlockLastHookTarget[Slot] == TargetCid)
-			m_BlockHookHoldTimer[Slot]++;
-		else
-		{
-			m_BlockLastHookTarget[Slot] = TargetCid;
-			m_BlockHookHoldTimer[Slot] = 1;
-		}
-	}
-	else
-	{
-		m_BlockHookHoldTimer[Slot] = 0;
-		m_BlockLastHookTarget[Slot] = -1;
-	}
-
-	// Intercept prediction for hook aiming
-	vec2 InterceptPos = PredictIntercept(BotChar.m_Pos, TargetChar.m_Pos, TargetChar.m_Vel, 60.0f);
-	vec2 HookAim = InterceptPos - BotChar.m_Pos;
-
-	m_BlockHookPulseTimer[Slot]++;
-
-	// Check if partner is currently in range and swinging hammer at target
-	bool PartnerInHammerRange = BothBlocking && (PartnerChar.m_ActiveWeapon == WEAPON_HAMMER && distance(PartnerChar.m_Pos, TargetChar.m_Pos) < 95.0f);
-
-	// Friendly Fire / Freeze Safety:
-	// NEVER hammer any enemy who is frozen on land! Hammer breaks freeze!
-	int CombatTargetRemainingTicks = 0;
-	bool CombatTargetInPit = false;
-	bool CombatTargetFrozen = GetPlayerFreezeState(TargetCid, &CombatTargetRemainingTicks, &CombatTargetInPit);
-	bool TargetAnyFreeze = CombatTargetFrozen || CombatTargetInPit || IsFreezeAt(TargetChar.m_Pos);
-
-	// Friendly Fire Safety: NEVER swing hammer if main tee is in the hammer blast radius!
-	bool MainInHammerBlast = IsDummy && HasPartner && (distance(BotChar.m_Pos, PartnerChar.m_Pos) < 95.0f);
-
-	// -------------------------------------------------------------------------
-	// -------------------------------------------------------------------------
-	// A. MELEE RANGE (DistToTarget < 95.0f): SMART TIMED HAMMER & COMBAT SPACING!
-	// -------------------------------------------------------------------------
-	if((TargetAnyFreeze && !CombatTargetInPit) || MainInHammerBlast)
-	{
-		pInput->m_Fire = 0; // STRICT ZERO: NEVER hammer frozen enemies on land or when main tee is near!
-	}
-	else if(DistToTarget < 95.0f && !BotChar.m_HammerHitDisabled)
-	{
-		// SMART TIMED HAMMER (Not just blind spam):
-		// High-skill Teeworlds blockers strike when the enemy is inside the optimal strike pocket,
-		// when relative velocity is closing, or when timed hold finishes.
-		float StrikeDist = 76.0f;
-		if(pLearned && pLearned->m_Hammered && pLearned->m_HammerStrikeDist > 15.0f)
-			StrikeDist = std::clamp(pLearned->m_HammerStrikeDist, 45.0f, 85.0f);
-
-		vec2 ToBot = (length(BotChar.m_Pos - TargetChar.m_Pos) > 0.1f) ? normalize(BotChar.m_Pos - TargetChar.m_Pos) : vec2(1, 0);
-		float ClosingSpeed = dot(TargetChar.m_Vel, ToBot);
-		bool TargetClosing = (ClosingSpeed >= -0.5f);
-		bool TargetAirborne = !Collision()->IsOnGround(TargetChar.m_Pos, 28.0f);
-		bool InPocket = (DistToTarget <= 64.0f) || (DistToTarget <= StrikeDist && (TargetClosing || TargetAirborne));
-		bool TimedStrike = pLearned && (pLearned->m_HammerDelayTicks > 0) && (m_BlockHookHoldTimer[Slot] >= pLearned->m_HammerDelayTicks);
-
-		// Aim hammer towards freeze (or directly at enemy)
-		vec2 HammerAim = (length(PushToFreeze) > 0.05f) ? PushToFreeze : (TargetChar.m_Pos - BotChar.m_Pos);
-
-		// Friendly Fire Safety: don't hammer partner towards freeze!
-		if(HasPartner && distance(BotChar.m_Pos, PartnerChar.m_Pos) < 95.0f)
-		{
-			HammerAim = TargetChar.m_Pos - BotChar.m_Pos;
-		}
-
-		// Downward Spike if enemy is airborne/above:
-		if(TargetChar.m_Pos.y < BotChar.m_Pos.y - 8.0f)
-		{
-			HammerAim.y += 0.45f;
-			if(length(HammerAim) > 0.01f)
-				HammerAim = normalize(HammerAim);
-		}
-
-		pInput->m_TargetX = round_to_int(HammerAim.x * 200.0f);
-		pInput->m_TargetY = round_to_int(HammerAim.y * 200.0f);
-
-		if(InPocket || TimedStrike)
-		{
-			pInput->m_Fire = (pInput->m_Fire + 1) | 1;
-			// CRITICAL TEEWORLDS MECHANIC:
-			// Release hook on hammer strike tick so impulse fling is not dampened by rope tension!
-			pInput->m_Hook = 0;
-		}
-		else
-		{
-			// Reel enemy into strike pocket before swinging into air!
-			pInput->m_Fire = 0;
-			pInput->m_Hook = 1;
-		}
-	}
-	else
-	{
-		// ---------------------------------------------------------------------
-		// B. MEDIUM/LONG RANGE: AGGRESSIVE HOOK LOCK & RAPID MULTIHOOK SPAM
-		// ---------------------------------------------------------------------
-		pInput->m_TargetX = round_to_int(HookAim.x);
-		pInput->m_TargetY = round_to_int(HookAim.y);
-		pInput->m_Fire = 0;
-
-		bool MainIsBlockingEnemy = IsDummy && HasPartner && (
-			PartnerChar.HookedPlayer() == TargetCid ||
-			(distance(PartnerChar.m_Pos, TargetChar.m_Pos) < 160.0f && length(PartnerChar.m_Vel) > 0.1f)
-		);
-
-		// Relay coordination: if Partner is hitting enemy with hammer right now,
-		// release our hook so partner's hammer knockback sends enemy flying into freeze!
-		if(PartnerInHammerRange)
-		{
-			pInput->m_Hook = 0;
-		}
-		else if(MainIsBlockingEnemy && PartnerChar.HookedPlayer() == TargetCid)
-		{
-			// Main player has enemy hooked and is controlling the fight! Don't fight hook or steal!
-			pInput->m_Hook = 0;
-		}
-		else if(PartnerHookingEnemy)
-		{
-			// DUAL HOOK: Partner has target hooked, we also lock on to double the pulling force!
-			pInput->m_Hook = 1;
-		}
-		else if(BotHookingEnemy)
-		{
-			// Link current maneuver to active grapple so outcome will train the model!
-			if(pLearned)
-			{
-				for(auto &G : m_vActiveGrapples)
-				{
-					if(G.m_AttackerCid == ClientId && G.m_VictimCid == TargetCid && !G.m_Released)
-					{
-						G.m_pUsedManeuver = pLearned;
+						PickSpot = Sp;
 						break;
 					}
 				}
+				SpotPos = vec2((float)PickSpot.x * 32.0f + 16.0f, (float)PickSpot.y * 32.0f + 16.0f);
 			}
+			vec2 WatchPos((float)Side.m_Watch.x * 32.0f + 16.0f, (float)Side.m_Watch.y * 32.0f + 16.0f);
 
-			// LEARNED FLING & KINETIC ARC RELEASE:
-			// Follow exact learned hook hold duration and distance threshold to fling enemy into freeze,
-			// OR release when victim's real-time trajectory is flying into freeze pit!
-			bool TimeToRelease = pLearned && (DistToTarget <= pLearned->m_HookReleaseDist || m_BlockHookHoldTimer[Slot] >= pLearned->m_HookHoldTicks);
-			float SpeedToFreeze = dot(TargetChar.m_Vel, PushToFreeze);
-			vec2 VictimFuturePos = TargetChar.m_Pos + TargetChar.m_Vel * 3.2f;
-			bool KineticFlingReady = (SpeedToFreeze > 2.6f && (IsFreezeAt(VictimFuturePos) || distance(TargetChar.m_Pos, FreezePos) < 140.0f));
-
-			if(TimeToRelease || KineticFlingReady)
+			if(distance(BotChar.m_Pos, SpotPos) > 40.0f)
 			{
-				pInput->m_Hook = 0; // Release hook so centrifugal impulse carries them into freeze
-				pInput->m_Jump = 1; // Jump whip impulse
-				if(pLearned && length(pLearned->m_ThrowAim) > 0.05f)
-				{
-					pInput->m_TargetX = round_to_int(pLearned->m_ThrowAim.x * 200.0f);
-					pInput->m_TargetY = round_to_int(pLearned->m_ThrowAim.y * 200.0f);
-				}
-				if(DistToTarget < 95.0f && !BotChar.m_HammerHitDisabled && !TargetAnyFreeze && !MainInHammerBlast)
-				{
-					pInput->m_Fire = (pInput->m_Fire + 1) | 1; // Hammer finish if in range
-				}
+				CNetObj_PlayerInput Nav = m_aAiPlanner[Slot].NavigateTo(Collision(), BotChar.m_Tuning, BotChar, SpotPos, PrevIn, CurTick, WbSide);
+				return CommitOut(Nav);
 			}
-			else
-			{
-				pInput->m_Hook = 1; // Hold hook firmly while reeling in to replicate human pull phase
-			}
-		}
-		else
-		{
-			// SMART HOOK CONTROL (Not just mindless spam):
-			// If already hooked and target is closing rapidly, maintain lock for smooth pull!
-			// If enemy is escaping, resisting, or not hooked, pulse rapidly to re-latch momentum!
-			vec2 ToBot = (length(BotChar.m_Pos - TargetChar.m_Pos) > 0.1f) ? normalize(BotChar.m_Pos - TargetChar.m_Pos) : vec2(1, 0);
-			bool TargetClosing = BotHookingEnemy && (dot(TargetChar.m_Vel, ToBot) > 1.2f);
-			if(TargetClosing)
-			{
-				pInput->m_Hook = 1; // Smooth drag
-			}
-			else if(DistToTarget < 340.0f)
-			{
-				pInput->m_Hook = ((m_BlockHookPulseTimer[Slot] % 3) != 0) ? 1 : 0;
-			}
-			else
-			{
-				pInput->m_Hook = 1; // Long range: solid lock to pull them in
-			}
+			CNetObj_PlayerInput Hold = m_aAiPlanner[Slot].WanderStep(Collision(), BotChar.m_Tuning, BotChar, PrevIn, CurTick, true, SpotPos.x, true, WatchPos, !WbLowerRole);
+			return CommitOut(Hold);
 		}
 
-		// Don't hook if main player is in the line of fire between dummy and target
-		if(IsDummy && HasPartner && pInput->m_Hook != 0 && distance(BotChar.m_Pos, PartnerChar.m_Pos) < 130.0f)
+		// FullMap autonomous mode: navigate toward busiest fight cluster (gameSpot) or wander safely with Guard()!
+		if(IsFullMapMode)
 		{
-			vec2 AimToTarget = TargetChar.m_Pos - BotChar.m_Pos;
-			vec2 AimToPartner = PartnerChar.m_Pos - BotChar.m_Pos;
-			if(length(AimToTarget) > 1.0f && length(AimToPartner) > 1.0f)
+			vec2 BestClusterPos(0.0f, 0.0f);
+			int BestClusterWeight = 0;
+			for(int i = 0; i < MAX_CLIENTS; ++i)
 			{
-				if(dot(normalize(AimToTarget), normalize(AimToPartner)) > 0.85f && length(AimToPartner) < length(AimToTarget))
+				if(i == ClientId || !GameClient()->m_Snap.m_aCharacters[i].m_Active || GameClient()->m_aClients[i].m_Team == TEAM_SPECTATORS)
+					continue;
+				vec2 Pi = GameClient()->m_aClients[i].m_Predicted.m_Pos;
+				if(m_aAiPlanner[Slot].IsInAvoidBox(Pi))
+					continue;
+				int W = 0;
+				for(int j = 0; j < MAX_CLIENTS; ++j)
 				{
-					pInput->m_Hook = 0; // Avoid hooking main tee!
+					if(j == ClientId || !GameClient()->m_Snap.m_aCharacters[j].m_Active || GameClient()->m_aClients[j].m_Team == TEAM_SPECTATORS)
+						continue;
+					if(distance(Pi, GameClient()->m_aClients[j].m_Predicted.m_Pos) <= 420.0f)
+						W += GetPlayerFreezeState(j, nullptr, nullptr) ? 1 : 2;
+				}
+				if(W > BestClusterWeight)
+				{
+					BestClusterWeight = W;
+					BestClusterPos = Pi;
 				}
 			}
+			if(BestClusterWeight > 0 && distance(BotChar.m_Pos, BestClusterPos) > 360.0f)
+			{
+				CNetObj_PlayerInput Nav = m_aAiPlanner[Slot].NavigateTo(Collision(), BotChar.m_Tuning, BotChar, BestClusterPos, PrevIn, CurTick, 0);
+				return CommitOut(Nav);
+			}
+			CNetObj_PlayerInput Roam = m_aAiPlanner[Slot].WanderStep(Collision(), BotChar.m_Tuning, BotChar, PrevIn, CurTick, false, 0.0f, false, vec2(0.0f, 0.0f), false);
+			return CommitOut(Roam);
 		}
+
+		if(IsDummy && HasPartner)
+		{
+			const float TargetDist = g_Config.m_ClArgonBodyguard ? GuardDist : 110.0f;
+			const float MinDist = std::max(55.0f, TargetDist * 0.55f);
+			const float DistToGuard = distance(BotChar.m_Pos, PartnerChar.m_Pos);
+
+			if(DistToGuard > TargetDist + 80.0f)
+			{
+				CNetObj_PlayerInput Nav = m_aAiPlanner[Slot].NavigateTo(Collision(), BotChar.m_Tuning, BotChar, PartnerChar.m_Pos, PrevIn, CurTick, 0);
+				return CommitOut(Nav);
+			}
+
+			CNetObj_PlayerInput Follow = PrevIn;
+			if((Follow.m_Fire & 1) != 0)
+				Follow.m_Fire = (Follow.m_Fire + 1) & ~1;
+			Follow.m_Hook = 0;
+			Follow.m_Jump = 0;
+			Follow.m_Direction = 0;
+
+			vec2 Diff = PartnerChar.m_Pos - BotChar.m_Pos;
+			if(DistToGuard < MinDist)
+			{
+				Follow.m_Direction = (BotChar.m_Pos.x < PartnerChar.m_Pos.x) ? -1 : 1;
+			}
+			else if(DistToGuard > TargetDist)
+			{
+				Follow.m_Direction = (Diff.x >= 0.0f) ? 1 : -1;
+				if(Collision()->CheckPoint(BotChar.m_Pos + vec2(Follow.m_Direction * 20.0f, 0.0f)) || Diff.y < -48.0f)
+					Follow.m_Jump = 1;
+			}
+			if(length(Diff) > 4.0f)
+			{
+				vec2 Look = normalize(Diff) * 250.0f;
+				Follow.m_TargetX = round_to_int(Look.x);
+				Follow.m_TargetY = round_to_int(Look.y);
+			}
+
+			Follow = m_aAiPlanner[Slot].Guard(Collision(), BotChar.m_Tuning, BotChar, Follow, PrevIn);
+			return CommitOut(Follow);
+		}
+		return false;
 	}
 
-	// -------------------------------------------------------------------------
-	// C. ANTI-PULL COUNTER-STRAFE (Enemy is hooking bot or partner!)
-	// -------------------------------------------------------------------------
-	if(EnemyHookingBot)
+	// 4. Active enemy -> If far away in Full-Map / WB mode, BFS Navigate directly to them first!
+	m_BlockTargetCid[Slot] = BestCid;
+	m_BlockCelebrating[Slot] = false;
+
+	const CCharacterCore &EnemyChar = GameClient()->m_aClients[BestCid].m_Predicted;
+	const float DistToEnemy = distance(BotChar.m_Pos, EnemyChar.m_Pos);
+	if(IsFullMapMode && DistToEnemy > 650.0f)
 	{
-		// Enemy is pulling us! We must fight the pull with opposite momentum and jump!
-		vec2 EnemyDelta = TargetChar.m_Pos - BotChar.m_Pos;
-		pInput->m_Direction = (EnemyDelta.x > 0.0f) ? -1 : 1;
-		pInput->m_Jump = 1;
-		pInput->m_Hook = 1;
+		CNetObj_PlayerInput Nav = m_aAiPlanner[Slot].NavigateTo(Collision(), BotChar.m_Tuning, BotChar, EnemyChar.m_Pos, PrevIn, CurTick, 0);
+		return CommitOut(Nav);
 	}
-	else if(EnemyHookingPartner && distance(BotChar.m_Pos, TargetChar.m_Pos) < 140.0f)
+
+	// 5. Close/Medium Combat -> Full 1-to-1 ddnet-ai Strong CEM + ThrowLines + WallSwing + PolishRope + opponent.json MLP
+	int EnemyFreezeTicks = 0;
+	bool EnemyInFreeze = false;
+	GetPlayerFreezeState(BestCid, &EnemyFreezeTicks, &EnemyInFreeze);
+
+	int SelfReloadTicks = 0;
+	int LastAttackTick = GameClient()->m_Snap.m_aCharacters[ClientId].m_Cur.m_AttackTick;
+	if(LastAttackTick > 0 && GameTickNow >= LastAttackTick)
 	{
-		// Enemy is dragging partner! Intercept and hammer enemy to break their hook!
-		pInput->m_Direction = (TargetChar.m_Pos.x > BotChar.m_Pos.x) ? 1 : -1;
-		pInput->m_Jump = 1;
-		pInput->m_Hook = 1;
+		int Elapsed = GameTickNow - LastAttackTick;
+		if(Elapsed < 6)
+			SelfReloadTicks = 6 - Elapsed;
 	}
-	else
+
+	CNetObj_PlayerInput EnemyInput = {};
+	EnemyInput.m_Direction = (EnemyChar.m_Vel.x > 0.5f) ? 1 : ((EnemyChar.m_Vel.x < -0.5f) ? -1 : 0);
+	EnemyInput.m_Hook = (EnemyChar.m_HookState == HOOK_FLYING || EnemyChar.m_HookState == HOOK_GRABBED) ? 1 : 0;
+	EnemyInput.m_Jump = (EnemyChar.m_Vel.y < -4.0f) ? 1 : 0;
+	const int EnemyAttackTick = GameClient()->m_Snap.m_aCharacters[BestCid].m_Cur.m_AttackTick;
+	if(EnemyAttackTick > 0 && GameTickNow >= EnemyAttackTick && (GameTickNow - EnemyAttackTick) <= 1)
+		EnemyInput.m_Fire = 1;
+	float EnemyAng = (float)EnemyChar.m_Angle / 256.0f;
+	EnemyInput.m_TargetX = round_to_int(std::cos(EnemyAng) * 300.0f);
+	EnemyInput.m_TargetY = round_to_int(std::sin(EnemyAng) * 300.0f);
+	EnemyInput.m_WantedWeapon = EnemyChar.m_ActiveWeapon + 1;
+
+	std::vector<SArgonAiProjectile> vProjectiles;
+	const int NumItems = Client()->SnapNumItems(IClient::SNAP_CURRENT);
+	for(int idx = 0; idx < NumItems && vProjectiles.size() < 32; ++idx)
 	{
-		// ---------------------------------------------------------------------
-		// D. OFFENSIVE POSITIONING: RETREAT TO THROW PERCH ("отходить туда, куда закинуть")
-		// ---------------------------------------------------------------------
-		vec2 IdealPos;
-
-		if(BothBlocking && m_BlockTargetCid[PartnerSlot] == TargetCid)
+		IClient::CSnapItem Item = Client()->SnapGetItem(IClient::SNAP_CURRENT, idx);
+		if(Item.m_Type == NETOBJTYPE_PROJECTILE && Item.m_pData && Item.m_DataSize >= (int)sizeof(CNetObj_Projectile))
 		{
-			// PINCER / SANDWICH:
-			// Whichever bot is closer to freeze takes the Finisher stance (on the pit side).
-			// The other bot takes the Driver stance (behind the enemy, cutting off retreat).
-			float MyDistFreeze = distance(BotChar.m_Pos, FreezePos);
-			float PartnerDistFreeze = distance(PartnerChar.m_Pos, FreezePos);
-			bool BotIsFinisher = (MyDistFreeze <= PartnerDistFreeze);
-
-			if(BotIsFinisher)
-			{
-				// Finisher: position between enemy and freeze pit
-				IdealPos = TargetChar.m_Pos + PushToFreeze * 45.0f;
-				if(IsFreezeAt(IdealPos) || CheckFreezePath(BotChar.m_Pos, IdealPos))
-					IdealPos = FreezePos - PushToFreeze * 32.0f;
-			}
-			else
-			{
-				// Driver / Flanker: position behind enemy to drive them into Finisher
-				IdealPos = TargetChar.m_Pos - PushToFreeze * 65.0f;
-				if(IsFreezeAt(IdealPos) || CheckFreezePath(BotChar.m_Pos, IdealPos))
-					IdealPos = TargetChar.m_Pos;
-			}
-		}
-		else if(pLearned && !IsFreezeAt(pLearned->m_PerchPos) && !CheckFreezePath(BotChar.m_Pos, pLearned->m_PerchPos))
-		{
-			// USE LEARNED THROWING PERCH & FOOTWORK REPOSITIONING
-			vec2 StancePos = pLearned->m_PerchPos;
-			if(BotHookingEnemy && length(pLearned->m_RepositionOffset) > 4.0f)
-			{
-				vec2 FootworkPos = pLearned->m_PerchPos + pLearned->m_RepositionOffset;
-				if(!IsFreezeAt(FootworkPos) && !CheckFreezePath(BotChar.m_Pos, FootworkPos))
-					StancePos = FootworkPos;
-			}
-			IdealPos = StancePos;
-		}
-		else
-		{
-			// THROW PERCH:
-			// Bot stands at safe ledge near freeze, pulling enemy towards freeze pit!
-			vec2 SafeEdgePos = FreezePos - PushToFreeze * 36.0f;
-			if(!IsFreezeAt(SafeEdgePos) && !CheckFreezePath(BotChar.m_Pos, SafeEdgePos))
-			{
-				IdealPos = SafeEdgePos;
-			}
-			else
-			{
-				vec2 CandidatePerch = TargetChar.m_Pos + PushToFreeze * 60.0f;
-				if(!IsFreezeAt(CandidatePerch) && !CheckFreezePath(BotChar.m_Pos, CandidatePerch))
-					IdealPos = CandidatePerch;
-				else
-					IdealPos = TargetChar.m_Pos;
-			}
-		}
-
-		// DANGER ZONE EVASION / ERROR PREVENTION:
-		// If IdealPos is in a learned death-trap zone where enemies previously froze our bot,
-		// shift stance away from enemy threat or retreat to safe terrain!
-		if(IsPositionInDangerZone(IdealPos, 70.0f, &TargetChar.m_Pos))
-		{
-			vec2 ThreatDir = (length(TargetChar.m_Pos - IdealPos) > 0.1f) ? normalize(TargetChar.m_Pos - IdealPos) : vec2(1, 0);
-			vec2 SafeShift = IdealPos - ThreatDir * 45.0f;
-			if(!IsFreezeAt(SafeShift) && !CheckFreezePath(BotChar.m_Pos, SafeShift))
-				IdealPos = SafeShift;
-		}
-
-		// PROACTIVE ESCAPE: If bot itself is currently standing inside a known danger trap:
-		if(IsPositionInDangerZone(BotChar.m_Pos, 65.0f, &TargetChar.m_Pos))
-		{
-			// Enemy threatens bot in a known death spot! Step away and jump to break hook angle!
-			vec2 ThreatDir = (length(TargetChar.m_Pos - BotChar.m_Pos) > 0.1f) ? normalize(TargetChar.m_Pos - BotChar.m_Pos) : vec2(1, 0);
-			IdealPos = BotChar.m_Pos - ThreatDir * 50.0f;
-			pInput->m_Jump = 1;
-		}
-
-		// OPPONENT PLAYSTYLE ADAPTIVE FOOTWORK ("игроки играют не одинаково"):
-		const COpponentProfile *pOppProfile = FindOpponentProfile(GameClient()->m_aClients[TargetCid].m_aName);
-		if(pOppProfile)
-		{
-			if(pOppProfile->m_Aggression >= 0.58f)
-			{
-				// Target is an aggressive rusher: yield 22px towards freeze pit so their forward speed throws them in!
-				IdealPos -= PushToFreeze * 22.0f;
-				if(DistToTarget < 90.0f && length(TargetChar.m_Vel) > 2.0f)
-					pInput->m_Jump = 1; // Jump whip counter
-			}
-			else if(pOppProfile->m_Aggression <= 0.35f)
-			{
-				// Target is a defensive camper: flank at diagonal angle rather than walking straight into hook
-				vec2 FlankOffset = vec2(-PushToFreeze.y, PushToFreeze.x) * 40.0f;
-				if(!IsFreezeAt(TargetChar.m_Pos + FlankOffset) && !CheckFreezePath(BotChar.m_Pos, TargetChar.m_Pos + FlankOffset))
-					IdealPos = TargetChar.m_Pos + FlankOffset;
-			}
-
-			if(pOppProfile->m_JumpFrequency >= 0.45f && DistToTarget < 110.0f)
-			{
-				if(TargetChar.m_Jumped != 0 || TargetChar.m_Pos.y < BotChar.m_Pos.y - 12.0f)
-					pInput->m_Jump = 1; // Counter-jump for downward air hammer spike
-			}
-
-			if(pOppProfile->m_TimesFrozenUs >= 2)
-			{
-				// Past nemesis: maintain wider defensive spacing (+16px margin)
-				if(DistToTarget < 80.0f)
-					IdealPos = BotChar.m_Pos + (BotChar.m_Pos.x < TargetChar.m_Pos.x ? vec2(-24.0f, 0.0f) : vec2(24.0f, 0.0f));
-			}
-		}
-
-		if(pLearned && pLearned->m_StrafingPattern == 1)
-		{
-			// Learned AD-strafe rhythm to dodge return hooks
-			int StrafeDir = ((m_BlockHookPulseTimer[Slot] / 4) % 2 == 0) ? 1 : -1;
-			IdealPos.x += (float)StrafeDir * 14.0f;
-		}
-
-		// COMBAT SPACING:
-		// Never stick/hug point-blank into enemy (< 65px)!
-		// Keep sweet-spot distance (~65-75px) so hammer hits land with 100% reliability!
-		if(DistToTarget < 65.0f)
-		{
-			// Back up slightly from enemy towards throw perch / safe spacing
-			IdealPos = BotChar.m_Pos + (BotChar.m_Pos.x < TargetChar.m_Pos.x ? vec2(-30.0f, 0.0f) : vec2(30.0f, 0.0f));
-		}
-
-		if(IdealPos.x > BotChar.m_Pos.x + 8.0f)
-			pInput->m_Direction = 1;
-		else if(IdealPos.x < BotChar.m_Pos.x - 8.0f)
-			pInput->m_Direction = -1;
-		else
-			pInput->m_Direction = (PushToFreeze.x > 0 ? 1 : -1);
-
-		// Precision edge guard: stop right on the safe tile edge (18px margin)
-		if(pInput->m_Direction != 0)
-		{
-			vec2 FrontStep = BotChar.m_Pos + vec2(pInput->m_Direction * 18.0f, 0.0f);
-			vec2 FloorStep = BotChar.m_Pos + vec2(pInput->m_Direction * 18.0f, 20.0f);
-			if(IsFreezeAt(FrontStep) || (IsFreezeAt(FloorStep) && !Collision()->CheckPoint(round_to_int(FloorStep.x), round_to_int(FloorStep.y))))
-			{
-				pInput->m_Direction = 0;
-			}
-		}
-
-		// Main player clearance: never bodyblock or shove main player!
-		if(IsDummy && HasPartner && distance(BotChar.m_Pos, PartnerChar.m_Pos) < 95.0f)
-		{
-			pInput->m_Direction = (BotChar.m_Pos.x < PartnerChar.m_Pos.x) ? -1 : 1;
-			pInput->m_Jump = 0;
-		}
-
-		// Centrifugal Jump-Whip Arc Fling ("куда прыгают / закинуть во фриз"):
-		// When enemy is hooked and reeling in, jump to whip them in an arc over bot and into freeze!
-		if(BotHookingEnemy && ((pLearned && pLearned->m_Jumped) || (DistToTarget < 175.0f && length(TargetChar.m_Vel) > 1.0f)))
-		{
-			pInput->m_Jump = 1;
-		}
-		else if(TargetChar.m_Pos.y < BotChar.m_Pos.y - 12.0f)
-		{
-			pInput->m_Jump = 1;
+			const auto *pProj = static_cast<const CNetObj_Projectile *>(Item.m_pData);
+			float Dt = (float)std::max(0, CurTick - pProj->m_StartTick) / (float)Client()->GameTickSpeed();
+			vec2 Vel((float)pProj->m_VelX / 100.0f, (float)pProj->m_VelY / 100.0f);
+			vec2 Pos((float)pProj->m_X + Vel.x * Dt * 50.0f, (float)pProj->m_Y + Vel.y * Dt * 50.0f);
+			vProjectiles.push_back({Pos, Vel});
 		}
 	}
 
-	// Safety: Bot NEVER enters freeze itself
-	ApplyAvoidFreeze(BotChar, pInput, false);
-	return true;
+	SArgonAiConfig AiCfg;
+	AiCfg.m_Strong = (g_Config.m_ClArgonAiStrong != 0);
+	AiCfg.m_AllowHammer = (g_Config.m_ClArgonBlockAutoHammer != 0) && !BotChar.m_HammerHitDisabled;
+	AiCfg.m_NoHammerUnfreeze = (g_Config.m_ClArgonBlockNoHammerUnfreeze != 0);
+	AiCfg.m_NoThawRope = true;
+	AiCfg.m_SpinHammer = (g_Config.m_ClArgonBlockSpinHammer != 0);
+	AiCfg.m_FastHammer = (g_Config.m_ClArgonBlockFastHammer != 0);
+	AiCfg.m_UseGuardShield = true;
+	AiCfg.m_WallDir = WbSide; // -1 = Left WB, +1 = Right WB, 0 = open map
+	AiCfg.m_StandoffPx = (BodyguardOnly && GuardMode <= 1) ? std::min(GuardDist, 250.0f) : 250.0f;
+
+	// Populate ddnet-ai spares list + up to 2 nearby third tees (planOthers = 2) for multi-tee physics simulation!
+	struct SThirdCand
+	{
+		int m_Cid;
+		float m_Dist;
+	};
+	std::vector<SThirdCand> vThirdCands;
+	for(int i = 0; i < MAX_CLIENTS; ++i)
+	{
+		if(i == ClientId || i == BestCid || (HasPartner && i == GuardClientId) || !GameClient()->m_Snap.m_aCharacters[i].m_Active)
+			continue;
+		if(GameClient()->m_aClients[i].m_Team == TEAM_SPECTATORS)
+			continue;
+		const CCharacterCore &FChar = GameClient()->m_aClients[i].m_Predicted;
+		float D = distance(BotChar.m_Pos, FChar.m_Pos);
+		bool IsFriendly = IsTeamPlayer(i) ||
+				  (LocalTeam > 0 && GameClient()->m_Teams.SameTeam(ClientId, i)) ||
+				  (!IsWarPlayer(i) && GameClient()->m_aClients[i].m_Friend);
+		if(IsFriendly && D <= 440.0f)
+			AiCfg.m_vSpares.push_back({FChar.m_Pos, FChar.m_Vel});
+		if(D <= 520.0f && !FChar.m_Solo && !FChar.m_DeepFrozen)
+			vThirdCands.push_back({i, D});
+	}
+	if(HasPartner && distance(BotChar.m_Pos, PartnerChar.m_Pos) <= 440.0f)
+		AiCfg.m_vSpares.push_back({PartnerChar.m_Pos, PartnerChar.m_Vel});
+
+	std::sort(vThirdCands.begin(), vThirdCands.end(), [](const SThirdCand &A, const SThirdCand &B) { return A.m_Dist < B.m_Dist; });
+	for(size_t ti = 0; ti < vThirdCands.size() && ti < 2; ti++)
+	{
+		int Tid = vThirdCands[ti].m_Cid;
+		const CCharacterCore &TChar = GameClient()->m_aClients[Tid].m_Predicted;
+		int TFrz = 0;
+		bool TInFrz = false;
+		GetPlayerFreezeState(Tid, &TFrz, &TInFrz);
+		CNetObj_PlayerInput TIn = {};
+		TIn.m_Direction = (TChar.m_Vel.x > 0.5f) ? 1 : ((TChar.m_Vel.x < -0.5f) ? -1 : 0);
+		TIn.m_Hook = (TChar.m_HookState == HOOK_FLYING || TChar.m_HookState == HOOK_GRABBED) ? 1 : 0;
+		TIn.m_Jump = (TChar.m_Vel.y < -4.0f) ? 1 : 0;
+		float TAng = (float)TChar.m_Angle / 256.0f;
+		TIn.m_TargetX = round_to_int(std::cos(TAng) * 300.0f);
+		TIn.m_TargetY = round_to_int(std::sin(TAng) * 300.0f);
+		AiCfg.m_vThirdTees.push_back({TChar, TFrz, TIn});
+	}
+
+	// Unpredicted slot (e.g. Dummy while Main plays): compensate RTT lag using buffered in-flight sent inputs
+	const bool IsSlotPredicted = !IsDummy && GameClient()->Predict();
+	if(!IsSlotPredicted && !m_aAiSentHistory[Slot].empty())
+	{
+		int LagTicks = std::clamp(Client()->PredGameTick(g_Config.m_ClDummy) - Client()->GameTick(g_Config.m_ClDummy), 0, 4);
+		int N = std::min(LagTicks, (int)m_aAiSentHistory[Slot].size());
+		for(int li = (int)m_aAiSentHistory[Slot].size() - N; li < (int)m_aAiSentHistory[Slot].size(); li++)
+			AiCfg.m_vSelfInFlight.push_back(m_aAiSentHistory[Slot][li]);
+	}
+
+	if(DistToEnemy > 240.0f)
+	{
+		AiCfg.m_HasGoal = true;
+		AiCfg.m_Goal = m_aAiPlanner[Slot].ComputeTravelWaypoint(Collision(), BotChar.m_Pos, EnemyChar.m_Pos, WbSide != 0, WbSide);
+		AiCfg.m_TravelWeight = 0.35f;
+	}
+	else if(AiMode == 0 && IsDummy && HasPartner && (BodyguardOnly || g_Config.m_ClArgonBodyguard))
+	{
+		if(distance(BotChar.m_Pos, PartnerChar.m_Pos) > GuardDist + 140.0f)
+		{
+			AiCfg.m_HasGoal = true;
+			AiCfg.m_Goal = PartnerChar.m_Pos;
+			AiCfg.m_TravelWeight = 0.45f;
+		}
+	}
+
+	CNetObj_PlayerInput Out = m_aAiPlanner[Slot].Decide(
+		Collision(),
+		BotChar.m_Tuning,
+		BotChar,
+		SelfFreezeTicks,
+		SelfReloadTicks,
+		EnemyChar,
+		true,
+		EnemyFreezeTicks,
+		EnemyInput,
+		HasPartner ? &PartnerChar : nullptr,
+		PartnerFrozen,
+		vProjectiles,
+		PrevIn,
+		CurTick,
+		BestCid,
+		AiCfg);
+
+	return CommitOut(Out);
 }
 
 bool CArgon::HandleDummyBlocker(CNetObj_PlayerInput *pDummyInput, int DummyIndex)
 {
-	if(!g_Config.m_ClArgonDummyBlocker && !m_DummyBlockKeyHeld)
+	if(!g_Config.m_ClArgonDummyBlocker && !g_Config.m_ClArgonBodyguard && !m_DummyBlockKeyHeld)
+	{
+		m_aAiClientId[1] = -1;
 		return false;
+	}
 
 	int DummyCid = GameClient()->m_aLocalIds[DummyIndex];
 	int MainCid = GameClient()->m_aLocalIds[!DummyIndex];
@@ -6768,11 +7427,648 @@ bool CArgon::HandleDummyBlocker(CNetObj_PlayerInput *pDummyInput, int DummyIndex
 bool CArgon::HandleMainBlocker(CNetObj_PlayerInput *pInput, int DummyIndex)
 {
 	if(!g_Config.m_ClArgonBlockBot && !m_MainBlockKeyHeld)
+	{
+		m_aAiClientId[0] = -1;
 		return false;
+	}
 
 	int MainCid = GameClient()->m_aLocalIds[DummyIndex];
 	int PartnerCid = Client()->DummyConnected() ? GameClient()->m_aLocalIds[!DummyIndex] : MainCid;
 	return ExecuteBlockerBot(pInput, MainCid, PartnerCid, false);
+}
+
+void CArgon::HandleBlockAssist(CNetObj_PlayerInput *pInput, int DummyIndex)
+{
+	const bool AnyEnabled = g_Config.m_ClArgonBlockKillHammer ||
+				g_Config.m_ClArgonBlockAutoThrow ||
+				g_Config.m_ClArgonBlockAntiHook ||
+				g_Config.m_ClArgonBlockEdgeGuard ||
+				g_Config.m_ClArgonBlockNoAccidentalUnfreeze ||
+				g_Config.m_ClArgonBlockFreezeShield ||
+				g_Config.m_ClArgonBlockAirDodge ||
+				g_Config.m_ClArgonBlockWallSave ||
+				g_Config.m_ClArgonBlockHammerDodge ||
+				g_Config.m_ClArgonBlockTubeCross ||
+				g_Config.m_ClArgonBlockAssistVisuals;
+
+	if(!AnyEnabled || Client()->State() != IClient::STATE_ONLINE || !CollisionIsValid() ||
+		g_Config.m_ClArgonBlockBot || m_MainBlockKeyHeld)
+	{
+		m_AssistHasLethal = false;
+		m_AssistGuaranteed = false;
+		m_vAssistArc.clear();
+		m_AssistDangerCid = -1;
+		m_aBlockAssistCache[DummyIndex] = SBlockAssistTickCache{};
+		m_aAutoThrowHoldRelease[DummyIndex] = false;
+		if(m_aBlockAssistNeedRelease[DummyIndex])
+		{
+			pInput->m_Fire = (pInput->m_Fire + 1) & ~1;
+			m_aBlockAssistNeedRelease[DummyIndex] = false;
+		}
+		return;
+	}
+
+	const int CurTick = Client()->GameTick(DummyIndex);
+	SBlockAssistTickCache &Cache = m_aBlockAssistCache[DummyIndex];
+
+	auto ApplyCache = [&]() {
+		if(Cache.m_SetDir)
+			pInput->m_Direction = Cache.m_Dir;
+		if(Cache.m_SetJump)
+			pInput->m_Jump = Cache.m_Jump;
+		if(Cache.m_SetHook)
+			pInput->m_Hook = Cache.m_Hook;
+		if(Cache.m_SetAim)
+		{
+			pInput->m_TargetX = Cache.m_TargetX;
+			pInput->m_TargetY = Cache.m_TargetY;
+		}
+		if(Cache.m_SetWeapon)
+			pInput->m_WantedWeapon = Cache.m_WantedWeapon;
+		if(Cache.m_CancelFire && (pInput->m_Fire & 1) != 0)
+			pInput->m_Fire = (pInput->m_Fire - 1) & INPUT_STATE_MASK;
+	};
+
+	// CRITICAL 50Hz TICK LOCK: SnapInput runs at 200-500 FPS!
+	// Never re-run physics simulations or re-increment m_Fire on sub-tick render frames!
+	if(CurTick == Cache.m_Tick)
+	{
+		ApplyCache();
+		return;
+	}
+
+	Cache = SBlockAssistTickCache{};
+	Cache.m_Tick = CurTick;
+
+	// 0. Cleanly release auto-triggered hammer & restore previous weapon (once per 50Hz tick)
+	if(m_aBlockAssistNeedRelease[DummyIndex])
+	{
+		pInput->m_Fire = (pInput->m_Fire + 1) & ~1;
+		m_aBlockAssistNeedRelease[DummyIndex] = false;
+	}
+	if(m_aBlockAssistCooldown[DummyIndex] > 0)
+		m_aBlockAssistCooldown[DummyIndex]--;
+	if(m_aBlockAssistRestoreTimer[DummyIndex] > 0)
+	{
+		m_aBlockAssistRestoreTimer[DummyIndex]--;
+		if(m_aBlockAssistRestoreTimer[DummyIndex] == 0 && m_aBlockAssistRestoreWeapon[DummyIndex] >= 0)
+		{
+			Cache.m_SetWeapon = true;
+			Cache.m_WantedWeapon = m_aBlockAssistRestoreWeapon[DummyIndex] + 1;
+			m_aBlockAssistRestoreWeapon[DummyIndex] = -1;
+		}
+	}
+
+	m_AssistHasLethal = false;
+	m_AssistGuaranteed = false;
+	m_vAssistArc.clear();
+	m_AssistDangerCid = -1;
+
+	const int LocalCid = GameClient()->m_aLocalIds[DummyIndex];
+	const int PartnerCid = Client()->DummyConnected() ? GameClient()->m_aLocalIds[!DummyIndex] : -1;
+	if(LocalCid < 0 || LocalCid >= MAX_CLIENTS || !GameClient()->m_Snap.m_aCharacters[LocalCid].m_Active)
+	{
+		ApplyCache();
+		return;
+	}
+
+	const CCharacterCore &LocalChar = GameClient()->m_aClients[LocalCid].m_Predicted;
+	if(!m_aAiPlanner[DummyIndex].IsMapLoadedFor(Collision()))
+	{
+		const char *pMap = Client()->ServerInfo().m_aMap;
+		m_aAiPlanner[DummyIndex].OnMapLoad(Collision(), (pMap && pMap[0]) ? pMap : m_aCurrentMap);
+	}
+
+	int LocalFrzTicks = 0;
+	bool LocalInFrz = false;
+	const bool LocalFrozen = GetPlayerFreezeState(LocalCid, &LocalFrzTicks, &LocalInFrz) || LocalChar.m_DeepFrozen;
+
+	// Allow active Copy Love Box TubeCross to continue while frozen mid-tube (crossing.ts:466)
+	if(LocalFrozen)
+	{
+		if(g_Config.m_ClArgonBlockTubeCross && !LocalChar.m_DeepFrozen && m_aAiPlanner[DummyIndex].IsCrossingActive())
+		{
+			const SArgonWbDef &Wb = m_aAiPlanner[DummyIndex].WbDef();
+			float MidX = (Wb.m_Left.m_HasCrossing && Wb.m_Right.m_HasCrossing) ? ((float)(Wb.m_Left.m_Chamber.m_X0 + Wb.m_Right.m_Chamber.m_X1) * 16.0f) : (117.0f * 32.0f);
+			int Side = Wb.m_OneSidedRight ? 1 : ((LocalChar.m_Pos.x < MidX) ? -1 : 1);
+			CNetObj_PlayerInput TubeOut = *pInput;
+			if(m_aAiPlanner[DummyIndex].AssistTubeCrossing(Collision(), LocalChar.m_Tuning, LocalChar, Side, CurTick, *pInput, TubeOut, true, LocalFrzTicks))
+			{
+				Cache.m_SetDir = true;
+				Cache.m_Dir = TubeOut.m_Direction;
+				Cache.m_SetJump = true;
+				Cache.m_Jump = TubeOut.m_Jump;
+				Cache.m_SetHook = true;
+				Cache.m_Hook = TubeOut.m_Hook;
+				Cache.m_SetAim = true;
+				Cache.m_TargetX = TubeOut.m_TargetX;
+				Cache.m_TargetY = TubeOut.m_TargetY;
+			}
+		}
+		ApplyCache();
+		return;
+	}
+
+	const int LocalTeam = GameClient()->m_Teams.Team(LocalCid);
+	const bool VisualsOn = (g_Config.m_ClArgonBlockAssistVisuals != 0);
+
+	auto IsValidEnemy = [&](int Cid) -> bool {
+		if(Cid < 0 || Cid >= MAX_CLIENTS || Cid == LocalCid || Cid == PartnerCid)
+			return false;
+		if(!GameClient()->m_Snap.m_aCharacters[Cid].m_Active)
+			return false;
+		if(GameClient()->m_aClients[Cid].m_Team == TEAM_SPECTATORS)
+			return false;
+		if(LocalTeam > 0 && GameClient()->m_Teams.SameTeam(LocalCid, Cid))
+			return false;
+		if(IsTeamPlayer(Cid))
+			return false;
+		if(!IsWarPlayer(Cid) && GameClient()->m_aClients[Cid].m_Friend)
+			return false;
+		return !GameClient()->m_aClients[Cid].m_Predicted.m_Solo;
+	};
+
+	auto TriggerHammerAt = [&](vec2 TargetPos) {
+		int CurWeap = LocalChar.m_ActiveWeapon;
+		if(CurWeap != WEAPON_HAMMER && m_aBlockAssistRestoreWeapon[DummyIndex] < 0)
+		{
+			m_aBlockAssistRestoreWeapon[DummyIndex] = CurWeap;
+			m_aBlockAssistRestoreTimer[DummyIndex] = 2;
+		}
+		vec2 Dir = normalize(TargetPos - LocalChar.m_Pos);
+		Cache.m_SetWeapon = true;
+		Cache.m_WantedWeapon = WEAPON_HAMMER + 1;
+		Cache.m_SetAim = true;
+		Cache.m_TargetX = round_to_int(Dir.x * 260.0f);
+		Cache.m_TargetY = round_to_int(Dir.y * 260.0f);
+		pInput->m_Fire = (pInput->m_Fire + 1) | 1;
+		m_aBlockAssistNeedRelease[DummyIndex] = true;
+		m_aBlockAssistCooldown[DummyIndex] = 10;
+	};
+
+	// 1. No Accidental Unfreeze: ONLY block hammer when genuinely hitting a safely-frozen enemy AWAY from freeze
+	// Never block when: holding hook (deliberate throw), enemy is right next to freeze (>= 0.72), enemy nearly thawed (<= 30t), or hit pushes into freeze!
+	if(g_Config.m_ClArgonBlockNoAccidentalUnfreeze && (pInput->m_Fire & 1) != 0 && pInput->m_Hook == 0 && LocalChar.HookedPlayer() < 0)
+	{
+		int CurWeap = (pInput->m_WantedWeapon > 0) ? (pInput->m_WantedWeapon - 1) : LocalChar.m_ActiveWeapon;
+		if(CurWeap == WEAPON_HAMMER)
+		{
+			vec2 Aim((float)pInput->m_TargetX, (float)pInput->m_TargetY);
+			for(int i = 0; i < MAX_CLIENTS; ++i)
+			{
+				if(!IsValidEnemy(i))
+					continue;
+				const CCharacterCore &En = GameClient()->m_aClients[i].m_Predicted;
+				int EnFrz = 0;
+				bool EnInFrz = false;
+				if(!GetPlayerFreezeState(i, &EnFrz, &EnInFrz) || En.m_DeepFrozen)
+					continue;
+				if(EnInFrz || EnFrz <= 30)
+					continue;
+				if(distance(LocalChar.m_Pos, En.m_Pos) > 74.0f)
+					continue;
+				if(m_aAiPlanner[DummyIndex].HazardNearness(En.m_Pos) >= 0.72f)
+					continue;
+				if(CArgonDdnetAiPlanner::HammerHitsTarget(LocalChar.m_Pos, En.m_Pos, Aim))
+				{
+					auto Sim = m_aAiPlanner[DummyIndex].SimulateHammerFreeze(Collision(), LocalChar.m_Tuning, LocalChar, En, 34, false, false);
+					if(!Sim.m_WillFreeze)
+					{
+						Cache.m_CancelFire = true;
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Anti-Hook Counter: enemy hooked us and is pulling us toward freeze
+	if(g_Config.m_ClArgonBlockAntiHook)
+	{
+		for(int i = 0; i < MAX_CLIENTS; ++i)
+		{
+			if(!IsValidEnemy(i))
+				continue;
+			const CCharacterCore &En = GameClient()->m_aClients[i].m_Predicted;
+			if(En.HookedPlayer() != LocalCid)
+				continue;
+
+			auto SelfFlight = m_aAiPlanner[DummyIndex].SimulateFlightFreeze(Collision(), LocalChar, 18, false, false);
+			bool DangerPull = SelfFlight.m_WillFreeze || (m_aAiPlanner[DummyIndex].HazardNearness(LocalChar.m_Pos) > 0.70f);
+			if(!DangerPull)
+				continue;
+
+			float Dist = distance(LocalChar.m_Pos, En.m_Pos);
+			if(Dist <= 68.0f && !LocalChar.m_HammerHitDisabled && m_aBlockAssistCooldown[DummyIndex] <= 0)
+			{
+				TriggerHammerAt(En.m_Pos);
+				ApplyCache();
+				return;
+			}
+			else if(SelfFlight.m_WillFreeze && SelfFlight.m_TicksToFreeze <= 10)
+			{
+				Cache.m_SetJump = true;
+				Cache.m_Jump = 1;
+				Cache.m_SetDir = true;
+				Cache.m_Dir = (LocalChar.m_Pos.x >= SelfFlight.m_FreezePos.x) ? 1 : -1;
+			}
+		}
+	}
+
+	// Latch hook release after AutoThrow until user physically releases RMB so DDNet NEVER spams re-hooks!
+	if(pInput->m_Hook == 0)
+		m_aAutoThrowHoldRelease[DummyIndex] = false;
+	else if(m_aAutoThrowHoldRelease[DummyIndex])
+	{
+		Cache.m_SetHook = true;
+		Cache.m_Hook = 0;
+	}
+
+	// 3. Auto Hook Throw / Hook+Hammer Combo when WE are hooking an enemy
+	if(g_Config.m_ClArgonBlockAutoThrow && pInput->m_Hook != 0 && (pInput->m_Fire & 1) == 0 && !m_aAutoThrowHoldRelease[DummyIndex])
+	{
+		int Hooked = LocalChar.HookedPlayer();
+		if(IsValidEnemy(Hooked))
+		{
+			const CCharacterCore &En = GameClient()->m_aClients[Hooked].m_Predicted;
+			int EnFrz = 0;
+			bool EnInFrz = false;
+			if(!GetPlayerFreezeState(Hooked, &EnFrz, &EnInFrz) && !En.m_DeepFrozen)
+			{
+				float Dist = distance(LocalChar.m_Pos, En.m_Pos);
+				if(Dist <= 68.0f && !LocalChar.m_HammerHitDisabled && m_aBlockAssistCooldown[DummyIndex] <= 0)
+				{
+					auto Combo = m_aAiPlanner[DummyIndex].SimulateHammerFreeze(Collision(), LocalChar.m_Tuning, LocalChar, En, 24, true, VisualsOn);
+					if(Combo.m_Guaranteed && Combo.m_TicksToFreeze <= 16)
+					{
+						if(VisualsOn)
+						{
+							m_AssistHasLethal = true;
+							m_AssistGuaranteed = true;
+							m_AssistFreezePos = Combo.m_FreezePos;
+							m_vAssistArc = std::move(Combo.m_vArc);
+						}
+						m_aAutoThrowHoldRelease[DummyIndex] = true;
+						Cache.m_SetHook = true;
+						Cache.m_Hook = 0;
+						TriggerHammerAt(En.m_Pos);
+						ApplyCache();
+						return;
+					}
+				}
+				if(length(En.m_Vel) > 6.5f)
+				{
+					auto ThrowSim = m_aAiPlanner[DummyIndex].SimulateFlightFreeze(Collision(), En, 14, true, VisualsOn);
+					if(ThrowSim.m_Guaranteed && ThrowSim.m_TicksToFreeze <= 6)
+					{
+						if(VisualsOn)
+						{
+							m_AssistHasLethal = true;
+							m_AssistGuaranteed = true;
+							m_AssistFreezePos = ThrowSim.m_FreezePos;
+							m_vAssistArc = std::move(ThrowSim.m_vArc);
+						}
+						m_aAutoThrowHoldRelease[DummyIndex] = true;
+						Cache.m_SetHook = true;
+						Cache.m_Hook = 0;
+						ApplyCache();
+						return;
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Auto Freeze Hammer + Lethal Enemy Threat Visuals (never hijack while hooking or manual firing)
+	if(g_Config.m_ClArgonBlockKillHammer || VisualsOn)
+	{
+		int BestKillCid = -1;
+		int BestKillTicks = 999;
+		SArgonFreezeSimResult BestSim;
+
+		for(int i = 0; i < MAX_CLIENTS; ++i)
+		{
+			if(!IsValidEnemy(i))
+				continue;
+			const CCharacterCore &En = GameClient()->m_aClients[i].m_Predicted;
+			float Dist = distance(LocalChar.m_Pos, En.m_Pos);
+			if(Dist > 110.0f)
+				continue;
+
+			int EnFrz = 0;
+			bool EnInFrz = false;
+			bool EnFrozen = GetPlayerFreezeState(i, &EnFrz, &EnInFrz) || En.m_DeepFrozen;
+
+			if(VisualsOn && !EnFrozen && Dist <= 92.0f && m_AssistDangerCid < 0)
+			{
+				auto Threat = m_aAiPlanner[DummyIndex].SimulateHammerFreeze(Collision(), LocalChar.m_Tuning, En, LocalChar, 30, true, false);
+				if(Threat.m_WillFreeze)
+				{
+					m_AssistDangerCid = i;
+					m_AssistDangerPos = En.m_Pos;
+				}
+			}
+
+			if(!EnFrozen && Dist <= 68.0f && !LocalChar.m_HammerHitDisabled)
+			{
+				auto Sim = m_aAiPlanner[DummyIndex].SimulateHammerFreeze(Collision(), LocalChar.m_Tuning, LocalChar, En, 35, true, VisualsOn);
+				if(Sim.m_WillFreeze)
+				{
+					bool Better = (BestKillCid < 0) ||
+						      (Sim.m_Guaranteed && !BestSim.m_Guaranteed) ||
+						      (Sim.m_Guaranteed == BestSim.m_Guaranteed && Sim.m_TicksToFreeze < BestKillTicks);
+					if(Better)
+					{
+						BestKillCid = i;
+						BestKillTicks = Sim.m_TicksToFreeze;
+						BestSim = std::move(Sim);
+					}
+				}
+			}
+		}
+
+		if(BestKillCid >= 0)
+		{
+			if(VisualsOn)
+			{
+				m_AssistHasLethal = true;
+				m_AssistGuaranteed = BestSim.m_Guaranteed;
+				m_AssistFreezePos = BestSim.m_FreezePos;
+				m_vAssistArc = std::move(BestSim.m_vArc);
+			}
+			if(g_Config.m_ClArgonBlockKillHammer && BestSim.m_Guaranteed &&
+				pInput->m_Hook == 0 && (pInput->m_Fire & 1) == 0 &&
+				m_aBlockAssistCooldown[DummyIndex] <= 0)
+			{
+				TriggerHammerAt(GameClient()->m_aClients[BestKillCid].m_Predicted.m_Pos);
+				ApplyCache();
+				return;
+			}
+		}
+	}
+
+	// Determine combat vs transit state
+	float NearestEnemyDist = 1e9f;
+	bool BeingHookedByEnemy = false;
+	for(int i = 0; i < MAX_CLIENTS; ++i)
+	{
+		if(!IsValidEnemy(i))
+			continue;
+		const CCharacterCore &En = GameClient()->m_aClients[i].m_Predicted;
+		float D = distance(LocalChar.m_Pos, En.m_Pos);
+		if(D < NearestEnemyDist)
+			NearestEnemyDist = D;
+		if(En.HookedPlayer() == LocalCid)
+			BeingHookedByEnemy = true;
+	}
+	const bool InTransit = m_aAiPlanner[DummyIndex].IsInTransitZone(LocalChar.m_Pos);
+	const bool InCombat = BeingHookedByEnemy || (NearestEnemyDist < 380.0f);
+	const bool LocalGrounded = Collision()->CheckPoint(LocalChar.m_Pos.x + 14.0f, LocalChar.m_Pos.y + 19.0f) ||
+				   Collision()->CheckPoint(LocalChar.m_Pos.x - 14.0f, LocalChar.m_Pos.y + 19.0f);
+
+	// 5. Auto Copy Love Box Freeze-Tube Crossing (only when player isn't manually hooking/jumping)
+	if(g_Config.m_ClArgonBlockTubeCross && m_aAiPlanner[DummyIndex].HasWb() && (InTransit || m_aAiPlanner[DummyIndex].IsCrossingActive()))
+	{
+		if(pInput->m_Hook != 0 || pInput->m_Jump != 0)
+		{
+			m_aAiPlanner[DummyIndex].CancelCrossing();
+		}
+		else
+		{
+			const SArgonWbDef &Wb = m_aAiPlanner[DummyIndex].WbDef();
+			int Side = 0;
+			if(m_aAiPlanner[DummyIndex].IsCrossingActive())
+			{
+				float MidX = (Wb.m_Left.m_HasCrossing && Wb.m_Right.m_HasCrossing) ? ((float)(Wb.m_Left.m_Chamber.m_X0 + Wb.m_Right.m_Chamber.m_X1) * 16.0f) : (117.0f * 32.0f);
+				Side = Wb.m_OneSidedRight ? 1 : ((LocalChar.m_Pos.x < MidX) ? -1 : 1);
+				if(LocalGrounded && pInput->m_Direction == -Side)
+				{
+					m_aAiPlanner[DummyIndex].CancelCrossing();
+					Side = 0;
+				}
+			}
+			else if(pInput->m_Direction != 0)
+			{
+				Side = Wb.m_OneSidedRight ? 1 : pInput->m_Direction;
+			}
+			if(Side != 0)
+			{
+				CNetObj_PlayerInput TubeOut = *pInput;
+				if(m_aAiPlanner[DummyIndex].AssistTubeCrossing(Collision(), LocalChar.m_Tuning, LocalChar, Side, CurTick, *pInput, TubeOut, false, 0))
+				{
+					Cache.m_SetDir = true;
+					Cache.m_Dir = TubeOut.m_Direction;
+					Cache.m_SetJump = true;
+					Cache.m_Jump = TubeOut.m_Jump;
+					Cache.m_SetHook = true;
+					Cache.m_Hook = TubeOut.m_Hook;
+					Cache.m_SetAim = true;
+					Cache.m_TargetX = TubeOut.m_TargetX;
+					Cache.m_TargetY = TubeOut.m_TargetY;
+					ApplyCache();
+					return;
+				}
+			}
+		}
+	}
+
+	// Never fight player's movement outside combat or during spawn-to-WB transit!
+	const bool AvoidHandlesSafety = (g_Config.m_ClArgonAvoidFreeze != 0) || m_aAvoidFreezeKeyHeld[DummyIndex];
+	if(!InCombat || (m_aRespawnTransit[DummyIndex] && !BeingHookedByEnemy && NearestEnemyDist > 240.0f))
+	{
+		ApplyCache();
+		return;
+	}
+
+	// 6. Edge Guard Assist: hold safe freeze ledge during exchanges unless AvoidFreeze handles it or player jumps/hooks
+	if(!AvoidHandlesSafety && g_Config.m_ClArgonBlockEdgeGuard && pInput->m_Jump == 0 && pInput->m_Hook == 0 && pInput->m_Direction != 0 && LocalGrounded)
+	{
+		vec2 Front = LocalChar.m_Pos + vec2(pInput->m_Direction * 18.0f, 0.0f);
+		vec2 EdgeBelow = LocalChar.m_Pos + vec2(pInput->m_Direction * 18.0f, 24.0f);
+		vec2 DeepBelow = LocalChar.m_Pos + vec2(pInput->m_Direction * 22.0f, 44.0f);
+		bool SolidBelow = Collision()->CheckPoint(EdgeBelow);
+		if(IsFreezeAt(Front) || (!SolidBelow && (IsFreezeAt(EdgeBelow) || IsFreezeAt(DeepBelow))))
+		{
+			Cache.m_SetDir = true;
+			Cache.m_Dir = 0;
+		}
+	}
+
+	// 7. Lethal Hammer Auto-Dodge: step away first; only jump if guaranteed lethal threat, enemy holds ready hammer, safe overhead, and point-blank
+	if(g_Config.m_ClArgonBlockHammerDodge)
+	{
+		for(int i = 0; i < MAX_CLIENTS; ++i)
+		{
+			if(!IsValidEnemy(i))
+				continue;
+			const CCharacterCore &En = GameClient()->m_aClients[i].m_Predicted;
+			if(En.m_ActiveWeapon != WEAPON_HAMMER || En.m_HammerHitDisabled)
+				continue;
+			float Dist = distance(LocalChar.m_Pos, En.m_Pos);
+			if(Dist > 68.0f)
+				continue;
+			int EnAtk = GameClient()->m_Snap.m_aCharacters[i].m_Cur.m_AttackTick;
+			if(EnAtk > 0 && CurTick >= EnAtk && (CurTick - EnAtk) < 14)
+				continue;
+			int EnFrz = 0;
+			bool EnInFrz = false;
+			if(GetPlayerFreezeState(i, &EnFrz, &EnInFrz) || En.m_DeepFrozen)
+				continue;
+			vec2 ToUs = normalize(LocalChar.m_Pos - En.m_Pos);
+			float EnAng = (float)En.m_Angle / 256.0f;
+			vec2 EnAim(std::cos(EnAng), std::sin(EnAng));
+			bool EnemyHookedUs = (En.HookedPlayer() == LocalCid);
+			if(!EnemyHookedUs && dot(EnAim, ToUs) < 0.35f)
+				continue;
+
+			auto Threat = m_aAiPlanner[DummyIndex].SimulateHammerFreeze(Collision(), LocalChar.m_Tuning, En, LocalChar, 24, true, false);
+			if(Threat.m_Guaranteed && Threat.m_TicksToFreeze <= 20)
+			{
+				int SafeDir = (LocalChar.m_Pos.x >= Threat.m_FreezePos.x) ? 1 : -1;
+				Cache.m_SetDir = true;
+				Cache.m_Dir = SafeDir;
+				bool NeedJump = LocalGrounded && (Dist < 52.0f || EnemyHookedUs);
+				bool SafeOverhead = !CheckFreezePath(LocalChar.m_Pos, LocalChar.m_Pos + vec2(0.0f, -128.0f));
+				if(NeedJump && SafeOverhead && SimulatePath(LocalChar, SafeDir, 1, pInput->m_Hook, SafeDir, 0, 14) == -1)
+				{
+					Cache.m_SetJump = true;
+					Cache.m_Jump = 1;
+				}
+				break;
+			}
+		}
+	}
+
+	// 8. Air-Strafe Freeze Dodge & 9. Auto Wall/Ceiling Rescue Hook (airborne in combat, never overrides player's hook)
+	if(!AvoidHandlesSafety && !LocalGrounded && pInput->m_Hook == 0 && (g_Config.m_ClArgonBlockAirDodge || g_Config.m_ClArgonBlockWallSave))
+	{
+		auto FallSim = m_aAiPlanner[DummyIndex].SimulateFlightFreeze(Collision(), LocalChar, 22, false, false);
+		if(FallSim.m_WillFreeze)
+		{
+			bool HasAirJump = ((LocalChar.m_Jumped & 2) == 0 && LocalChar.m_Jumps > 0);
+			if(g_Config.m_ClArgonBlockAirDodge)
+			{
+				int SafeDir = (LocalChar.m_Pos.x >= FallSim.m_FreezePos.x) ? 1 : -1;
+				Cache.m_SetDir = true;
+				Cache.m_Dir = SafeDir;
+				if(HasAirJump && FallSim.m_TicksToFreeze <= 11)
+				{
+					int StrafeHit = SimulatePath(LocalChar, SafeDir, 0, 0, SafeDir, 0, 20);
+					if(StrafeHit != -1)
+					{
+						int JumpHit = SimulatePath(LocalChar, SafeDir, 1, 0, SafeDir, 0, 20);
+						if(JumpHit == -1 || JumpHit > StrafeHit + 3)
+						{
+							Cache.m_SetJump = true;
+							Cache.m_Jump = 1;
+						}
+					}
+				}
+			}
+			if(g_Config.m_ClArgonBlockWallSave && LocalChar.m_HookState == HOOK_IDLE && !HasAirJump && FallSim.m_TicksToFreeze <= 10)
+			{
+				int Hx = 0, Hy = 0, HDir = 0;
+				if(m_aAiPlanner[DummyIndex].FindWallRescueHook(Collision(), LocalChar, FallSim.m_FreezePos, &Hx, &Hy, &HDir))
+				{
+					Cache.m_SetAim = true;
+					Cache.m_TargetX = Hx;
+					Cache.m_TargetY = Hy;
+					Cache.m_SetHook = true;
+					Cache.m_Hook = 1;
+					Cache.m_SetDir = true;
+					Cache.m_Dir = HDir;
+				}
+			}
+		}
+	}
+
+	// 10. DDNet-AI Freeze Shield (Guard()): ONLY when AvoidFreeze is OFF and player isn't jumping/hooking manually!
+	if(!AvoidHandlesSafety && g_Config.m_ClArgonBlockFreezeShield && !InTransit && !m_aRespawnTransit[DummyIndex] &&
+		pInput->m_Jump == 0 && pInput->m_Hook == 0 && LocalChar.HookedPlayer() < 0)
+	{
+		CNetObj_PlayerInput CurIn = *pInput;
+		if(Cache.m_SetDir)
+			CurIn.m_Direction = Cache.m_Dir;
+		if(Cache.m_SetJump)
+			CurIn.m_Jump = Cache.m_Jump;
+		if(Cache.m_SetHook)
+			CurIn.m_Hook = Cache.m_Hook;
+		CNetObj_PlayerInput Safe = m_aAiPlanner[DummyIndex].Guard(Collision(), LocalChar.m_Tuning, LocalChar, CurIn, CurIn);
+		if(Safe.m_Direction != CurIn.m_Direction)
+		{
+			Cache.m_SetDir = true;
+			Cache.m_Dir = Safe.m_Direction;
+		}
+		if(Safe.m_Jump != CurIn.m_Jump)
+		{
+			Cache.m_SetJump = true;
+			Cache.m_Jump = Safe.m_Jump;
+		}
+		if(Safe.m_Hook && !CurIn.m_Hook)
+		{
+			Cache.m_SetHook = true;
+			Cache.m_Hook = 1;
+			Cache.m_SetAim = true;
+			Cache.m_TargetX = Safe.m_TargetX;
+			Cache.m_TargetY = Safe.m_TargetY;
+		}
+	}
+
+	ApplyCache();
+}
+
+void CArgon::RenderBlockAssist()
+{
+	if(!g_Config.m_ClArgonBlockAssistVisuals)
+		return;
+
+	Graphics()->TextureClear();
+
+	// 1. Predicted freeze-throw / kill-hammer trajectory arc (Green = guaranteed, Yellow = escapable)
+	if(m_AssistHasLethal && m_vAssistArc.size() >= 2)
+	{
+		static std::vector<IGraphics::CLineItem> s_vLines;
+		s_vLines.clear();
+		for(size_t i = 0; i + 1 < m_vAssistArc.size(); ++i)
+			s_vLines.emplace_back(m_vAssistArc[i], m_vAssistArc[i + 1]);
+
+		ColorRGBA ArcCol = m_AssistGuaranteed ? ColorRGBA(0.15f, 1.0f, 0.45f, 0.95f) : ColorRGBA(1.0f, 0.85f, 0.15f, 0.80f);
+		Graphics()->LinesBegin();
+		Graphics()->SetColor(ArcCol);
+		Graphics()->LinesDraw(s_vLines.data(), s_vLines.size());
+		Graphics()->LinesEnd();
+
+		// Landing X marker at predicted freeze tile
+		s_vLines.clear();
+		vec2 P = m_AssistFreezePos;
+		s_vLines.emplace_back(P + vec2(-10.0f, -10.0f), P + vec2(10.0f, 10.0f));
+		s_vLines.emplace_back(P + vec2(-10.0f, 10.0f), P + vec2(10.0f, -10.0f));
+		Graphics()->LinesBegin();
+		Graphics()->SetColor(ArcCol);
+		Graphics()->LinesDraw(s_vLines.data(), s_vLines.size());
+		Graphics()->LinesEnd();
+	}
+
+	// 2. Red danger ring around enemy whose hammer would throw US into freeze
+	if(m_AssistDangerCid >= 0)
+	{
+		static std::vector<IGraphics::CLineItem> s_vRing;
+		s_vRing.clear();
+		const int Segs = 24;
+		const float Pulse = 30.0f + 4.0f * std::sin((float)Client()->LocalTime() * 14.0f);
+		for(int i = 0; i < Segs; ++i)
+		{
+			float A0 = (float)i / (float)Segs * 2.0f * pi;
+			float A1 = (float)(i + 1) / (float)Segs * 2.0f * pi;
+			s_vRing.emplace_back(
+				m_AssistDangerPos + vec2(std::cos(A0) * Pulse, std::sin(A0) * Pulse),
+				m_AssistDangerPos + vec2(std::cos(A1) * Pulse, std::sin(A1) * Pulse));
+		}
+		Graphics()->LinesBegin();
+		Graphics()->SetColor(ColorRGBA(1.0f, 0.2f, 0.2f, 0.95f));
+		Graphics()->LinesDraw(s_vRing.data(), s_vRing.size());
+		Graphics()->LinesEnd();
+	}
 }
 
 void CArgon::ConKeyBlockBot(IConsole::IResult *pResult, void *pUserData)
@@ -6866,8 +8162,8 @@ void CArgon::ConAddLearnedBlock(IConsole::IResult *pResult, void *pUserData)
 	for(auto &Existing : pThis->m_vLearnedBlockManeuvers)
 	{
 		if(str_comp(Existing.m_aMap, Maneuver.m_aMap) == 0 &&
-		   distance(Existing.m_VictimPos, Maneuver.m_VictimPos) < 64.0f &&
-		   distance(Existing.m_FreezePos, Maneuver.m_FreezePos) < 64.0f)
+			distance(Existing.m_VictimPos, Maneuver.m_VictimPos) < 64.0f &&
+			distance(Existing.m_FreezePos, Maneuver.m_FreezePos) < 64.0f)
 		{
 			Existing.m_SuccessCount = std::max(Existing.m_SuccessCount, Maneuver.m_SuccessCount);
 			Existing.m_AttemptCount = std::max(Existing.m_AttemptCount, Maneuver.m_AttemptCount);
@@ -6907,9 +8203,12 @@ void CArgon::ConOpponentProfiles(IConsole::IResult *pResult, void *pUserData)
 		if(Shown <= 8)
 		{
 			const char *pStyle = "Balanced";
-			if(Prof.m_Aggression >= 0.58f) pStyle = "Rusher/Aggressive";
-			else if(Prof.m_Aggression <= 0.35f) pStyle = "Camper/Defensive";
-			else if(Prof.m_JumpFrequency >= 0.45f) pStyle = "Jumper/Acrobat";
+			if(Prof.m_Aggression >= 0.58f)
+				pStyle = "Rusher/Aggressive";
+			else if(Prof.m_Aggression <= 0.35f)
+				pStyle = "Camper/Defensive";
+			else if(Prof.m_JumpFrequency >= 0.45f)
+				pStyle = "Jumper/Acrobat";
 
 			char aDetail[256];
 			str_format(aDetail, sizeof(aDetail), "[%s] Aggr: %.0f%% | Jump: %.0f%% | Hammer: %.0f%% | W/L: %d-%d | Style: %s",
@@ -6996,7 +8295,7 @@ void CArgon::ConAddDangerZone(IConsole::IResult *pResult, void *pUserData)
 	for(auto &Existing : pThis->m_vLearnedDangerZones)
 	{
 		if(str_comp(Existing.m_aMap, Danger.m_aMap) == 0 &&
-		   distance(Existing.m_VulnerablePos, Danger.m_VulnerablePos) < 64.0f)
+			distance(Existing.m_VulnerablePos, Danger.m_VulnerablePos) < 64.0f)
 		{
 			Existing.m_OccurrenceCount = std::max(Existing.m_OccurrenceCount, Danger.m_OccurrenceCount);
 			return;
@@ -7099,7 +8398,7 @@ bool CArgon::IsLegitimateDangerZone(vec2 VulnerablePos, vec2 ThreatPos, vec2 Fre
 
 void CArgon::PruneGarbageManeuvers()
 {
-	for(auto it = m_vLearnedBlockManeuvers.begin(); it != m_vLearnedBlockManeuvers.end(); )
+	for(auto it = m_vLearnedBlockManeuvers.begin(); it != m_vLearnedBlockManeuvers.end();)
 	{
 		bool IsJunk = false;
 		if(!IsHighQualityManeuver(*it))
@@ -7295,7 +8594,7 @@ void CArgon::UpdateBlockLearning()
 
 		// Track active grapples in real time
 		if(Sample.m_HookedPlayer >= 0 && Sample.m_HookedPlayer < MAX_CLIENTS && Sample.m_HookedPlayer != i &&
-		   GameClient()->m_Snap.m_aCharacters[Sample.m_HookedPlayer].m_Active)
+			GameClient()->m_Snap.m_aCharacters[Sample.m_HookedPlayer].m_Active)
 		{
 			int VicId = Sample.m_HookedPlayer;
 			const CCharacterCore &VicChar = GameClient()->m_aClients[VicId].m_Predicted;
@@ -7370,7 +8669,7 @@ void CArgon::UpdateBlockLearning()
 			for(size_t g = 0; g < m_vActiveGrapples.size(); ++g)
 			{
 				if(m_vActiveGrapples[g].m_VictimCid == Victim &&
-				   CurrentTick - m_vActiveGrapples[g].m_ReleaseTick <= 125)
+					CurrentTick - m_vActiveGrapples[g].m_ReleaseTick <= 125)
 				{
 					FoundGrappleIdx = (int)g;
 					break;
@@ -7389,7 +8688,8 @@ void CArgon::UpdateBlockLearning()
 						RecordLearnedMistake(G.m_VictimStartPos, G.m_AttackerStartPos, VictimLandingFreeze,
 							GameClient()->m_aClients[G.m_AttackerCid].m_aName, Victim, G.m_AttackerCid);
 						COpponentProfile *pOpp = GetOrCreateOpponentProfile(G.m_AttackerCid);
-						if(pOpp) pOpp->m_TimesFrozenUs++;
+						if(pOpp)
+							pOpp->m_TimesFrozenUs++;
 						RecordManeuverOutcome(G.m_VictimStartPos, G.m_AttackerStartPos, false, true);
 					}
 				}
@@ -7401,7 +8701,8 @@ void CArgon::UpdateBlockLearning()
 					{
 						RecordManeuverOutcome(G.m_AttackerStartPos, G.m_VictimStartPos, true, false);
 						COpponentProfile *pOpp = GetOrCreateOpponentProfile(Victim);
-						if(pOpp) pOpp->m_TimesWeFrozeThem++;
+						if(pOpp)
+							pOpp->m_TimesWeFrozeThem++;
 					}
 
 					CBlockManeuver Maneuver;
@@ -7507,7 +8808,8 @@ void CArgon::UpdateBlockLearning()
 							RecordLearnedMistake(VInit.m_Pos, AInit.m_Pos, VictimLandingFreeze,
 								GameClient()->m_aClients[BestAttacker].m_aName, Victim, BestAttacker);
 							COpponentProfile *pOpp = GetOrCreateOpponentProfile(BestAttacker);
-							if(pOpp) pOpp->m_TimesFrozenUs++;
+							if(pOpp)
+								pOpp->m_TimesFrozenUs++;
 							RecordManeuverOutcome(VInit.m_Pos, AInit.m_Pos, false, true);
 						}
 					}
@@ -7518,7 +8820,8 @@ void CArgon::UpdateBlockLearning()
 						{
 							RecordManeuverOutcome(AInit.m_Pos, VInit.m_Pos, true, false);
 							COpponentProfile *pOpp = GetOrCreateOpponentProfile(Victim);
-							if(pOpp) pOpp->m_TimesWeFrozeThem++;
+							if(pOpp)
+								pOpp->m_TimesWeFrozeThem++;
 						}
 
 						CBlockManeuver Maneuver;
@@ -7571,7 +8874,7 @@ void CArgon::UpdateBlockLearning()
 		if(!G.m_Released)
 		{
 			bool StillHooking = (GameClient()->m_Snap.m_aCharacters[G.m_AttackerCid].m_Active &&
-			                     GameClient()->m_aClients[G.m_AttackerCid].m_Predicted.HookedPlayer() == G.m_VictimCid);
+					     GameClient()->m_aClients[G.m_AttackerCid].m_Predicted.HookedPlayer() == G.m_VictimCid);
 			if(!StillHooking)
 			{
 				G.m_Released = true;
@@ -7617,8 +8920,8 @@ void CArgon::RecordLearnedManeuver(const CBlockManeuver &Maneuver, const char *p
 	for(auto &Existing : m_vLearnedBlockManeuvers)
 	{
 		if((!NewManeuver.m_aMap[0] || !Existing.m_aMap[0] || str_comp(Existing.m_aMap, NewManeuver.m_aMap) == 0) &&
-		   distance(Existing.m_VictimPos, NewManeuver.m_VictimPos) < 140.0f &&
-		   distance(Existing.m_FreezePos, NewManeuver.m_FreezePos) < 140.0f)
+			distance(Existing.m_VictimPos, NewManeuver.m_VictimPos) < 140.0f &&
+			distance(Existing.m_FreezePos, NewManeuver.m_FreezePos) < 140.0f)
 		{
 			Existing.m_SuccessCount++;
 			Existing.m_AttemptCount = std::max(Existing.m_AttemptCount + 1, Existing.m_SuccessCount);
@@ -7703,7 +9006,7 @@ void CArgon::RecordLearnedMistake(vec2 VulnerablePos, vec2 ThreatPos, vec2 Freez
 	for(auto &Existing : m_vLearnedDangerZones)
 	{
 		if((!Danger.m_aMap[0] || !Existing.m_aMap[0] || str_comp(Existing.m_aMap, Danger.m_aMap) == 0) &&
-		   distance(Existing.m_VulnerablePos, Danger.m_VulnerablePos) < 80.0f)
+			distance(Existing.m_VulnerablePos, Danger.m_VulnerablePos) < 80.0f)
 		{
 			Existing.m_OccurrenceCount++;
 			Existing.m_VulnerablePos = mix(Existing.m_VulnerablePos, Danger.m_VulnerablePos, 0.25f);
@@ -8178,8 +9481,7 @@ void CArgon::RenderTeeLaserWings(vec2 BodyPos, vec2 Dir, int ClientId, float Alp
 		std::min(1.0f, OuterCol.r * 0.35f + 0.65f),
 		std::min(1.0f, OuterCol.g * 0.35f + 0.65f),
 		std::min(1.0f, OuterCol.b * 0.35f + 0.65f),
-		OuterCol.a * 0.95f
-	);
+		OuterCol.a * 0.95f);
 
 	float FacingX = 1.0f;
 	if(std::abs(Dir.x) > 0.05f)
@@ -8197,7 +9499,8 @@ void CArgon::RenderTeeLaserWings(vec2 BodyPos, vec2 Dir, int ClientId, float Alp
 
 	auto DrawLaserQuad = [this](vec2 From, vec2 To, ColorRGBA Col, float Width) {
 		float Len = distance(From, To);
-		if(Len <= 0.001f) return;
+		if(Len <= 0.001f)
+			return;
 		vec2 SegmentDir = (To - From) / Len;
 		vec2 Out = vec2(SegmentDir.y, -SegmentDir.x) * Width;
 		Graphics()->SetColor(Col);
@@ -8334,8 +9637,7 @@ void CArgon::RenderTeeHalo(vec2 BodyPos, vec2 Dir, int ClientId, float Alpha, fl
 		std::min(1.0f, HaloCol.r * 0.35f + 0.65f),
 		std::min(1.0f, HaloCol.g * 0.35f + 0.65f),
 		std::min(1.0f, HaloCol.b * 0.35f + 0.65f),
-		HaloCol.a * 0.95f
-	);
+		HaloCol.a * 0.95f);
 
 	float Time = (float)Client()->GlobalTime();
 	float Bob = std::sin(Time * 4.0f) * 2.0f;
@@ -8467,7 +9769,8 @@ void CArgon::RenderTeeKatana(vec2 BodyPos, vec2 Dir, int ClientId, float Alpha, 
 
 	auto DrawSegment = [this](vec2 P1, vec2 P2, float W1, float W2, ColorRGBA Col) {
 		float Len = distance(P1, P2);
-		if(Len <= 0.001f) return;
+		if(Len <= 0.001f)
+			return;
 		vec2 D = (P2 - P1) / Len;
 		vec2 N(-D.y, D.x);
 		Graphics()->SetColor(Col);
@@ -8541,8 +9844,7 @@ void CArgon::RenderTeeHorns(vec2 BodyPos, vec2 Dir, int ClientId, float Alpha, f
 		std::min(1.0f, HornsCol.r * 0.4f + 0.6f),
 		std::min(1.0f, HornsCol.g * 0.4f + 0.6f),
 		std::min(1.0f, HornsCol.b * 0.4f + 0.6f),
-		HornsCol.a
-	);
+		HornsCol.a);
 
 	float TiltX = std::clamp(Dir.x, -1.0f, 1.0f) * (3.0f * Scale);
 	float Time = (float)Client()->GlobalTime();
@@ -8624,8 +9926,7 @@ void CArgon::RenderTeeCrown(vec2 BodyPos, vec2 Dir, int ClientId, float Alpha, f
 		CrownBase + vec2(-BandW * 0.5f, -BandH),
 		CrownBase + vec2(BandW * 0.5f, -BandH),
 		CrownBase + vec2(BandW * 0.5f, 0.0f),
-		CrownBase + vec2(-BandW * 0.5f, 0.0f)
-	);
+		CrownBase + vec2(-BandW * 0.5f, 0.0f));
 	Graphics()->QuadsDrawFreeform(&Band, 1);
 
 	float aPeakX[5] = {-12.0f, -6.0f, 0.0f, 6.0f, 12.0f};
@@ -8683,8 +9984,7 @@ void CArgon::RenderTeeOrbiters(vec2 BodyPos, vec2 Dir, int ClientId, float Alpha
 		std::min(1.0f, OrbCol.r * 0.35f + 0.65f),
 		std::min(1.0f, OrbCol.g * 0.35f + 0.65f),
 		std::min(1.0f, OrbCol.b * 0.35f + 0.65f),
-		OrbCol.a
-	);
+		OrbCol.a);
 
 	float Time = (float)Client()->GlobalTime();
 	const int NumOrbs = 3;
@@ -8777,7 +10077,8 @@ void CArgon::RenderTeeTail(vec2 BodyPos, vec2 Dir, int ClientId, float Alpha, fl
 		float W2 = (3.4f - (float)(s + 1) * 0.45f) * Scale;
 
 		float Len = distance(P1, P2);
-		if(Len <= 0.001f) continue;
+		if(Len <= 0.001f)
+			continue;
 		vec2 D = (P2 - P1) / Len;
 		vec2 N(-D.y, D.x);
 
@@ -8785,8 +10086,7 @@ void CArgon::RenderTeeTail(vec2 BodyPos, vec2 Dir, int ClientId, float Alpha, fl
 			mix(0.15f, TailCol.r, (float)s / (float)Segments),
 			mix(0.15f, TailCol.g, (float)s / (float)Segments),
 			mix(0.15f, TailCol.b, (float)s / (float)Segments),
-			0.95f * Alpha
-		);
+			0.95f * Alpha);
 
 		Graphics()->SetColor(SegCol);
 		IGraphics::CFreeformItem Quad(P1 - N * W1, P1 + N * W1, P2 + N * W2, P2 - N * W2);
@@ -8812,8 +10112,7 @@ void CArgon::RenderTeeTail(vec2 BodyPos, vec2 Dir, int ClientId, float Alpha, fl
 		std::min(1.0f, TailCol.r * 0.4f + 0.6f),
 		std::min(1.0f, TailCol.g * 0.4f + 0.6f),
 		std::min(1.0f, TailCol.b * 0.4f + 0.6f),
-		TailCol.a
-	);
+		TailCol.a);
 	Graphics()->SetColor(TipCore);
 	Graphics()->DrawCircle(TipP.x, TipP.y, 2.0f * Scale, 8);
 
@@ -8892,7 +10191,7 @@ void CArgon::RenderTeeBreasts(vec2 BodyPos, vec2 Dir, int ClientId, float Alpha,
 	ColorRGBA SkinShadow(0.92f, 0.74f, 0.70f, 0.95f * Alpha);
 
 	// Render order: back cup first, front cup on top
-	vec2 aCups[2] = { CupL_Pos, CupR_Pos };
+	vec2 aCups[2] = {CupL_Pos, CupR_Pos};
 	if(FacingX > 0.0f)
 	{
 		aCups[0] = CupL_Pos;
@@ -8928,8 +10227,7 @@ void CArgon::RenderTeeBreasts(vec2 BodyPos, vec2 Dir, int ClientId, float Alpha,
 			std::min(1.0f, TopCol.r * 0.5f + 0.5f),
 			std::min(1.0f, TopCol.g * 0.5f + 0.5f),
 			std::min(1.0f, TopCol.b * 0.5f + 0.5f),
-			0.85f * TopCol.a
-		);
+			0.85f * TopCol.a);
 		Graphics()->SetColor(Highlight);
 		Graphics()->DrawCircle(Pos.x - CupRadius * 0.25f, Pos.y - CupRadius * 0.25f, CupRadius * 0.35f, 10);
 	}
@@ -8940,8 +10238,7 @@ void CArgon::RenderTeeBreasts(vec2 BodyPos, vec2 Dir, int ClientId, float Alpha,
 		std::min(1.0f, TopCol.r * 1.2f),
 		std::min(1.0f, TopCol.g * 1.2f),
 		std::min(1.0f, TopCol.b * 1.2f),
-		TopCol.a
-	);
+		TopCol.a);
 	Graphics()->SetColor(KnotCol);
 	Graphics()->DrawCircle(BridgePos.x, BridgePos.y + 1.0f * Scale, 2.2f * Scale, 8);
 
@@ -8963,7 +10260,8 @@ void CArgon::RenderTargetCircle()
 	{
 		int LocalCid = GameClient()->m_aLocalIds[Dummy];
 		vec2 LocalPos = (LocalCid >= 0 && LocalCid < MAX_CLIENTS && GameClient()->m_Snap.m_aCharacters[LocalCid].m_Active) ?
-			GameClient()->m_aClients[LocalCid].m_RenderPos : GameClient()->m_Camera.m_Center;
+					GameClient()->m_aClients[LocalCid].m_RenderPos :
+					GameClient()->m_Camera.m_Center;
 
 		float ClosestDist = 1200.0f;
 		for(int i = 0; i < MAX_CLIENTS; ++i)
@@ -9032,7 +10330,8 @@ void CArgon::RenderTargetCircle()
 	const float OuterThick = 2.8f;
 	for(int s = 0; s < Segments; ++s)
 	{
-		if((s % 3) == 2) continue;
+		if((s % 3) == 2)
+			continue;
 
 		float a1 = Rot1 + (float)s * Step;
 		float a2 = Rot1 + (float)(s + 1) * Step;
@@ -9045,8 +10344,7 @@ void CArgon::RenderTargetCircle()
 			RingCenter + d1 * (OuterR - OuterThick),
 			RingCenter + d2 * (OuterR - OuterThick),
 			RingCenter + d2 * (OuterR + OuterThick),
-			RingCenter + d1 * (OuterR + OuterThick)
-		);
+			RingCenter + d1 * (OuterR + OuterThick));
 		Graphics()->QuadsDrawFreeform(&Quad, 1);
 	}
 
@@ -9058,12 +10356,12 @@ void CArgon::RenderTargetCircle()
 		std::min(1.0f, RingCol.r * 0.4f + 0.6f),
 		std::min(1.0f, RingCol.g * 0.4f + 0.6f),
 		std::min(1.0f, RingCol.b * 0.4f + 0.6f),
-		RingCol.a * 0.95f
-	);
+		RingCol.a * 0.95f);
 	Graphics()->SetColor(InnerCol);
 	for(int s = 0; s < Segments; ++s)
 	{
-		if((s % 4) == 3) continue;
+		if((s % 4) == 3)
+			continue;
 		float a1 = Rot2 + (float)s * Step;
 		float a2 = Rot2 + (float)(s + 1) * Step;
 		vec2 d1(std::cos(a1), std::sin(a1) * 0.38f);
@@ -9072,8 +10370,7 @@ void CArgon::RenderTargetCircle()
 			RingCenter + d1 * (InnerR - InnerThick),
 			RingCenter + d2 * (InnerR - InnerThick),
 			RingCenter + d2 * (InnerR + InnerThick),
-			RingCenter + d1 * (InnerR + InnerThick)
-		);
+			RingCenter + d1 * (InnerR + InnerThick));
 		Graphics()->QuadsDrawFreeform(&Quad, 1);
 	}
 
@@ -9148,7 +10445,8 @@ void CArgon::RenderMovementTrail()
 		float Frac2 = std::clamp(1.0f - (Age2 / MaxTrailLife), 0.0f, 1.0f);
 
 		float Len = distance(P1, P2);
-		if(Len < 0.001f) continue;
+		if(Len < 0.001f)
+			continue;
 		vec2 D = (P2 - P1) / Len;
 		vec2 N(-D.y, D.x);
 
@@ -9175,8 +10473,7 @@ void CArgon::RenderMovementTrail()
 			std::min(1.0f, C1.r * 0.4f + 0.6f),
 			std::min(1.0f, C1.g * 0.4f + 0.6f),
 			std::min(1.0f, C1.b * 0.4f + 0.6f),
-			C1.a * 0.90f * Frac1
-		);
+			C1.a * 0.90f * Frac1);
 		Graphics()->SetColor(Core1);
 		IGraphics::CFreeformItem CoreQuad(P1 - N * (W1 * 0.35f), P1 + N * (W1 * 0.35f), P2 + N * (W2 * 0.35f), P2 - N * (W2 * 0.35f));
 		Graphics()->QuadsDrawFreeform(&CoreQuad, 1);
@@ -9227,7 +10524,7 @@ void CArgon::RenderOffscreenArrows()
 
 		const float Margin = 32.0f;
 		bool IsOnScreen = (EnemyPos.x >= WorldScreen.m_TopLeft.x - Margin && EnemyPos.x <= WorldScreen.m_BottomRight.x + Margin &&
-			EnemyPos.y >= WorldScreen.m_TopLeft.y - Margin && EnemyPos.y <= WorldScreen.m_BottomRight.y + Margin);
+				   EnemyPos.y >= WorldScreen.m_TopLeft.y - Margin && EnemyPos.y <= WorldScreen.m_BottomRight.y + Margin);
 		if(IsOnScreen)
 			continue;
 
@@ -9323,7 +10620,8 @@ void CArgon::RenderSoundEsp()
 
 	int LocalId = GameClient()->m_aLocalIds[g_Config.m_ClDummy];
 	vec2 LocalPos = (LocalId >= 0 && LocalId < MAX_CLIENTS && GameClient()->m_Snap.m_aCharacters[LocalId].m_Active) ?
-		GameClient()->m_aClients[LocalId].m_RenderPos : GameClient()->m_Camera.m_Center;
+				GameClient()->m_aClients[LocalId].m_RenderPos :
+				GameClient()->m_Camera.m_Center;
 
 	ColorRGBA BaseColor;
 	if(!g_Config.m_ClArgonSoundEspRainbow)
@@ -9371,8 +10669,7 @@ void CArgon::RenderSoundEsp()
 				Pulse.m_Pos + d1 * (Radius - Thick1),
 				Pulse.m_Pos + d2 * (Radius - Thick1),
 				Pulse.m_Pos + d2 * (Radius + Thick1),
-				Pulse.m_Pos + d1 * (Radius + Thick1)
-			);
+				Pulse.m_Pos + d1 * (Radius + Thick1));
 			Graphics()->QuadsDrawFreeform(&Quad, 1);
 		}
 
@@ -9385,12 +10682,12 @@ void CArgon::RenderSoundEsp()
 				std::min(1.0f, Color.r * 0.5f + 0.5f),
 				std::min(1.0f, Color.g * 0.5f + 0.5f),
 				std::min(1.0f, Color.b * 0.5f + 0.5f),
-				Color.a * Alpha * 0.45f
-			);
+				Color.a * Alpha * 0.45f);
 			Graphics()->SetColor(EchoCol);
 			for(int s = 0; s < Segments; ++s)
 			{
-				if((s % 2) != 0) continue;
+				if((s % 2) != 0)
+					continue;
 				float a1 = (float)s * Step;
 				float a2 = (float)(s + 1) * Step;
 				vec2 d1(std::cos(a1), std::sin(a1) * 0.55f);
@@ -9400,8 +10697,7 @@ void CArgon::RenderSoundEsp()
 					Pulse.m_Pos + d1 * (EchoRadius - EchoThick),
 					Pulse.m_Pos + d2 * (EchoRadius - EchoThick),
 					Pulse.m_Pos + d2 * (EchoRadius + EchoThick),
-					Pulse.m_Pos + d1 * (EchoRadius + EchoThick)
-				);
+					Pulse.m_Pos + d1 * (EchoRadius + EchoThick));
 				Graphics()->QuadsDrawFreeform(&Quad, 1);
 			}
 		}
@@ -9438,14 +10734,13 @@ void CArgon::RenderSoundEsp()
 			float By = EqBaseY - BarH;
 
 			ColorRGBA BarCol = (b >= 5) ?
-				ColorRGBA(1.0f, 0.3f, 0.45f, Alpha * 0.85f) :
-				((b >= 3) ? ColorRGBA(0.2f, 0.95f, 0.65f, Alpha * 0.85f) : ColorRGBA(0.2f, 0.75f, 1.0f, Alpha * 0.85f));
+						   ColorRGBA(1.0f, 0.3f, 0.45f, Alpha * 0.85f) :
+						   ((b >= 3) ? ColorRGBA(0.2f, 0.95f, 0.65f, Alpha * 0.85f) : ColorRGBA(0.2f, 0.75f, 1.0f, Alpha * 0.85f));
 
 			Graphics()->SetColor(BarCol);
 			IGraphics::CFreeformItem EqQuad(
 				vec2(Bx, By), vec2(Bx + BarWidth, By),
-				vec2(Bx + BarWidth, EqBaseY), vec2(Bx, EqBaseY)
-			);
+				vec2(Bx + BarWidth, EqBaseY), vec2(Bx, EqBaseY));
 			Graphics()->QuadsDrawFreeform(&EqQuad, 1);
 		}
 	}
@@ -9459,7 +10754,8 @@ void CArgon::RenderSoundEsp()
 		float Age = CurTime - Pulse.m_Time;
 		float Progress = std::clamp(Age / MaxLife, 0.0f, 1.0f);
 		float Alpha = (1.0f - Progress);
-		if(Alpha < 0.12f) continue;
+		if(Alpha < 0.12f)
+			continue;
 
 		float DistMeters = distance(LocalPos, Pulse.m_Pos) / 32.0f;
 		const char *pLabel = "ACOUSTIC";
@@ -9566,8 +10862,7 @@ void CArgon::RenderAirJumpRings()
 				Ring.m_Pos + d1 * (Radius - Thick),
 				Ring.m_Pos + d2 * (Radius - Thick),
 				Ring.m_Pos + d2 * (Radius + Thick),
-				Ring.m_Pos + d1 * (Radius + Thick)
-			);
+				Ring.m_Pos + d1 * (Radius + Thick));
 			Graphics()->QuadsDrawFreeform(&Quad, 1);
 		}
 
@@ -9577,12 +10872,12 @@ void CArgon::RenderAirJumpRings()
 			std::min(1.0f, Col.r * 0.3f + 0.7f),
 			std::min(1.0f, Col.g * 0.3f + 0.7f),
 			std::min(1.0f, Col.b * 0.3f + 0.7f),
-			Col.a * Alpha * 0.95f
-		);
+			Col.a * Alpha * 0.95f);
 		Graphics()->SetColor(InnerCol);
 		for(int s = 0; s < Segments; ++s)
 		{
-			if((s % 3) == 0) continue;
+			if((s % 3) == 0)
+				continue;
 			float a1 = (float)s * Step;
 			float a2 = (float)(s + 1) * Step;
 			vec2 d1(std::cos(a1), std::sin(a1) * 0.38f);
@@ -9592,8 +10887,7 @@ void CArgon::RenderAirJumpRings()
 				Ring.m_Pos + d1 * (InnerRadius - 1.8f),
 				Ring.m_Pos + d2 * (InnerRadius - 1.8f),
 				Ring.m_Pos + d2 * (InnerRadius + 1.8f),
-				Ring.m_Pos + d1 * (InnerRadius + 1.8f)
-			);
+				Ring.m_Pos + d1 * (InnerRadius + 1.8f));
 			Graphics()->QuadsDrawFreeform(&Quad, 1);
 		}
 
@@ -9604,8 +10898,7 @@ void CArgon::RenderAirJumpRings()
 			Ring.m_Pos + vec2(-CoreSize, 0.0f),
 			Ring.m_Pos + vec2(0.0f, -CoreSize * 0.5f),
 			Ring.m_Pos + vec2(CoreSize, 0.0f),
-			Ring.m_Pos + vec2(0.0f, CoreSize * 0.5f)
-		);
+			Ring.m_Pos + vec2(0.0f, CoreSize * 0.5f));
 		Graphics()->QuadsDrawFreeform(&Core, 1);
 
 		// 4. Downward kinetic thrust smoke/vapor puffs
@@ -9698,8 +10991,7 @@ void CArgon::RenderLaserShockwaves()
 				Sw.m_Pos + d1 * (Radius - Thick),
 				Sw.m_Pos + d2 * (Radius - Thick),
 				Sw.m_Pos + d2 * (Radius + Thick),
-				Sw.m_Pos + d1 * (Radius + Thick)
-			);
+				Sw.m_Pos + d1 * (Radius + Thick));
 			Graphics()->QuadsDrawFreeform(&Quad, 1);
 		}
 
@@ -9709,8 +11001,7 @@ void CArgon::RenderLaserShockwaves()
 			std::min(1.0f, Col.r * 0.4f + 0.6f),
 			std::min(1.0f, Col.g * 0.4f + 0.6f),
 			std::min(1.0f, Col.b * 0.4f + 0.6f),
-			Col.a * Alpha * 0.85f
-		);
+			Col.a * Alpha * 0.85f);
 		Graphics()->SetColor(HexCol);
 		const int HexSides = 6;
 		const float HexStep = (2.0f * pi) / (float)HexSides;
@@ -9726,8 +11017,7 @@ void CArgon::RenderLaserShockwaves()
 				Sw.m_Pos + d1 * (HexRadius - 2.0f),
 				Sw.m_Pos + d2 * (HexRadius - 2.0f),
 				Sw.m_Pos + d2 * (HexRadius + 2.0f),
-				Sw.m_Pos + d1 * (HexRadius + 2.0f)
-			);
+				Sw.m_Pos + d1 * (HexRadius + 2.0f));
 			Graphics()->QuadsDrawFreeform(&HexQuad, 1);
 		}
 
@@ -9739,8 +11029,7 @@ void CArgon::RenderLaserShockwaves()
 			Sw.m_Pos + vec2(0.0f, -CoreSize),
 			Sw.m_Pos + vec2(CoreSize, 0.0f),
 			Sw.m_Pos + vec2(0.0f, CoreSize),
-			Sw.m_Pos + vec2(-CoreSize, 0.0f)
-		);
+			Sw.m_Pos + vec2(-CoreSize, 0.0f));
 		Graphics()->QuadsDrawFreeform(&Diamond, 1);
 
 		// 4. 12 radial decelerating plasma spark jets
@@ -9971,8 +11260,8 @@ void CArgon::RenderFreezeVignette()
 	float TotalAlpha = std::clamp(m_FreezeVignetteAlpha + FrostPulse, 0.0f, 1.0f);
 
 	ColorRGBA FrostColor = DangerClose ?
-		ColorRGBA(1.0f, 0.20f, 0.28f, TotalAlpha * 0.85f) :
-		ColorRGBA(0.40f, 0.82f, 1.0f, TotalAlpha * 0.75f);
+				       ColorRGBA(1.0f, 0.20f, 0.28f, TotalAlpha * 0.85f) :
+				       ColorRGBA(0.40f, 0.82f, 1.0f, TotalAlpha * 0.75f);
 
 	// 1. Full-screen textured crystalline frost overlay using m_FrostVignetteTexture
 	if(m_FrostVignetteTexture.IsValid())
@@ -10065,5 +11354,3 @@ void CArgon::RenderFreezeVignette()
 
 	Graphics()->MapScreen(SavedScreen);
 }
-
-

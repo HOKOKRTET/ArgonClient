@@ -643,6 +643,12 @@ int CGameClient::OnSnapInput(int *pData, bool Dummy, bool Force)
 		return sizeof(Input);
 	};
 
+	// Like the main bot, the autonomous dummy owns the whole input while active.
+	if(m_Argon.HandleDummyBlocker(&m_DummyInput, !g_Config.m_ClDummy))
+	{
+		return SendDummyPacket(m_DummyInput);
+	}
+
 	if(m_Argon.HandleDummyAutoAled(&m_DummyInput, !g_Config.m_ClDummy))
 	{
 		return SendDummyPacket(m_DummyInput);
@@ -659,11 +665,6 @@ int CGameClient::OnSnapInput(int *pData, bool Dummy, bool Force)
 	}
 
 	if(m_Argon.HandleDummyEvasion(&m_DummyInput, !g_Config.m_ClDummy))
-	{
-		return SendDummyPacket(m_DummyInput);
-	}
-
-	if(m_Argon.HandleDummyBlocker(&m_DummyInput, !g_Config.m_ClDummy))
 	{
 		return SendDummyPacket(m_DummyInput);
 	}
@@ -734,6 +735,24 @@ int CGameClient::OnSnapInput(int *pData, bool Dummy, bool Force)
 void CGameClient::PrepareInputForSend(int *pData, int Size, bool Dummy)
 {
 	m_FastPractice.PrepareInputForSend(pData, Size, Dummy);
+
+	// The engine can skip identical main inputs. Record only packets it sends,
+	// with exactly the intended tick and controls the server will receive.
+	const int Conn = g_Config.m_ClDummy ^ (int)Dummy;
+	auto &State = m_Argon.m_aBridge[Conn];
+	const int Tick = Client()->PredGameTick(g_Config.m_ClDummy);
+	if(Size == sizeof(CNetObj_PlayerInput) && State.m_OwnId >= 0 &&
+		State.m_OwnId == m_aLocalIds[Conn])
+	{
+		auto &History = State.m_Applied;
+		if(!History.empty() && History.back().m_Tick > Tick)
+			History.clear();
+		if(History.empty() || History.back().m_Tick != Tick)
+			History.push_back({Tick, {}});
+		mem_copy(&History.back().m_Input, pData, sizeof(CNetObj_PlayerInput));
+		if(History.size() > 24)
+			History.pop_front();
+	}
 }
 // bestclient
 
@@ -1371,6 +1390,9 @@ void CGameClient::OnMessage(int MsgId, CUnpacker *pUnpacker, int Conn, bool Dumm
 		m_aNextChangeInfo[Conn] = pMsg->m_WaitUntil;
 		return;
 	}
+
+	if(MsgId == NETMSGTYPE_SV_PREINPUT || MsgId == NETMSGTYPE_SV_KILLMSG)
+		m_Argon.OnServerEvent(Conn, MsgId, pRawMsg);
 
 	if(Dummy)
 	{
@@ -2032,6 +2054,11 @@ void CGameClient::InvalidateSnapshot()
 	m_Snap.m_SpecInfo.m_Zoom = 1.0f;
 	m_Snap.m_LocalClientId = -1;
 	SnapCollectEntities();
+}
+
+void CGameClient::OnServerSnapshot(int Conn, int Tick, const CSnapshot *pSnap)
+{
+	m_Argon.OnServerSnapshot(Conn, Tick, pSnap);
 }
 
 void CGameClient::OnNewSnapshot(bool DummySwapped)

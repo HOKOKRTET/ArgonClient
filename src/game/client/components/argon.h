@@ -8,7 +8,10 @@
 #include <game/gamecore.h>
 #include <generated/protocol.h>
 
+#include <deque>
 #include <vector>
+#include "argon_ai.h"
+#include "argon_ai_bridge.h"
 #include "argon_tas.h"
 
 class CArgon : public CComponent
@@ -23,8 +26,11 @@ public:
 	void OnRender() override;
 	void OnMapLoad() override;
 	void OnNewSnapshot() override;
+	void OnServerSnapshot(int Conn, int Tick, const CSnapshot *pSnap);
+	void OnServerEvent(int Conn, int Msg, const void *pRawMsg);
 	void OnMessage(int Msg, void *pRawMsg) override;
 	void OnStateChange(int NewState, int OldState) override;
+	void OnShutdown() override;
 
 	// Chat message handler for Auto Reply
 	void OnChatMessage(int ClientId, int Team, const char *pLine, bool Highlighted);
@@ -81,6 +87,10 @@ public:
 	// Unified Blocker Bot implementation (used by both Dummy and Main)
 	bool ExecuteBlockerBot(CNetObj_PlayerInput *pInput, int ClientId, int GuardClientId, bool IsDummy);
 
+	// Manual Block PvP Assist (Copy Love Box helpers: Kill Hammer, Auto Throw, Anti-Hook, Edge Guard, No Accidental Unfreeze)
+	void HandleBlockAssist(CNetObj_PlayerInput *pInput, int DummyIndex);
+	void RenderBlockAssist();
+
 	// Called from CGameClient::OnSnapInput for dummy parkour trail following to rejoin main
 	bool HandleDummyParkourTrail(CNetObj_PlayerInput *pDummyInput, int DummyIndex);
 
@@ -95,7 +105,17 @@ public:
 	vec2 FindClosestFreeze(vec2 AroundPos, float MaxDistTiles = 15.0f);
 
 	// Avoid-freeze core application
-	void ApplyAvoidFreeze(const CCharacterCore &Char, CNetObj_PlayerInput *pInput, bool CheckStartIgnore = true);
+	bool TryFreezeWallMovement(const CCharacterCore &StartCore, CNetObj_PlayerInput &Input, vec2 DangerHitPos, int LookaheadTicks) const;
+	void ApplyAvoidFreeze(
+		const CCharacterCore &Char,
+		CNetObj_PlayerInput *pInput,
+		bool CheckStartIgnore = true,
+		int DummyIndex = 0,
+		bool InBlockCombat = false,
+		bool HasEnemyPuller = false,
+		vec2 EnemyPullerPos = vec2(0.0f, 0.0f),
+		bool *pOutUnavoidable = nullptr);
+	void TrySelfAutoUnfreeze(const CCharacterCore &LocalChar, CNetObj_PlayerInput *pInput, int DummyIndex, bool HasLaser);
 
 	// Auto Aled: hammer unfreeze / rescue partner when falling or at freeze line
 	bool HandleDummyAutoAled(CNetObj_PlayerInput *pDummyInput, int DummyIndex);
@@ -119,6 +139,14 @@ public:
 		int FirstDir, int FirstJump, int FirstHook,
 		int ContDir, int ContJump,
 		int MaxTicks) const;
+	int SimulatePathEx(
+		const CCharacterCore &StartCore,
+		int FirstDir, int FirstJump, int SecondJump, int FirstHook,
+		int ContDir, int HoldFirstDirTicks,
+		int MaxTicks,
+		bool HasEnemyPuller = false,
+		vec2 EnemyPullerPos = vec2(0.0f, 0.0f),
+		vec2 *pOutHitPos = nullptr) const;
 
 	// DDNet-AI inspired navigation hazard lookahead and ballistic intercept prediction
 	bool HazardWithinPx(vec2 Pos, int Direction, float DistancePx) const;
@@ -210,6 +238,7 @@ public:
 	void ClearTeamList();
 	void PrintTeamList();
 	bool IsTeamPlayer(int ClientId) const;
+	bool IsThirdBotClient(int ClientId, const char *pNameOverride = nullptr) const;
 
 	void Notify(const char *pMsg, ColorRGBA Color = ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f), const char *pTitle = "Argon");
 
@@ -239,11 +268,98 @@ public:
 	bool m_JetRideActive = false;
 	bool m_HookRideActive = false;
 	int64_t m_LastAutoReplyTime = 0;
+	int64_t m_LastHookClosestTime = 0;
+	bool m_PendingAutoVote = false;
+	int64_t m_AutoVoteTriggerTime = 0;
+	int m_AutoVoteVal = 0;
+	CArgonDdnetAiPlanner m_aAiPlanner[NUM_DUMMIES];
+	CArgonAiNodeBridge m_AiNodeBridge;
+	struct SBridgeState
+	{
+		int m_Tick = -1;
+		int m_OwnId = -1;
+		int m_LastDecision = -1;
+		int m_ExtraTicks = 0;
+		std::vector<CNetMsg_Sv_KillMsg> m_vKills;
+		std::vector<CNetMsg_Sv_PreInput> m_vPreInputs;
+		struct SApplied
+		{
+			int m_Tick;
+			CNetObj_PlayerInput m_Input;
+		};
+		std::deque<SApplied> m_Applied;
+	};
+	SBridgeState m_aBridge[NUM_DUMMIES];
+	int m_aBridgeFireRevision[NUM_DUMMIES] = {};
+	int m_aAiHammerHelperCd[NUM_DUMMIES] = {};
+	bool m_aAiHammerHelperNeedRelease[NUM_DUMMIES] = {};
+	int m_aAiClientId[NUM_DUMMIES] = {-1, -1};
+	int m_aLastBridgeFire[NUM_DUMMIES] = {0, 0};
+	CNetObj_PlayerInput m_aPrevAiInput[NUM_DUMMIES] = {};
+	int m_aLastAiTick[NUM_DUMMIES] = {-1, -1};
+	CNetObj_PlayerInput m_aLastAiOut[NUM_DUMMIES] = {};
+	bool m_aLastAiActive[NUM_DUMMIES] = {false, false};
+	int m_aAiFrozenTicks[NUM_DUMMIES] = {0, 0};
+	int64_t m_aAiLastKillTime[NUM_DUMMIES] = {0, 0};
+	bool m_aAiPendingSlashKill[NUM_DUMMIES] = {false, false};
+	int64_t m_aAiKillSentTime[NUM_DUMMIES] = {0, 0};
+	int m_aAiAtUsTick[NUM_DUMMIES][MAX_CLIENTS] = {};
+	int m_aAiAtFriendTick[NUM_DUMMIES][MAX_CLIENTS] = {};
+	int m_aAiFrozenSinceTick[NUM_DUMMIES][MAX_CLIENTS] = {};
+	int m_aAiInputFirstSeenTick[NUM_DUMMIES][MAX_CLIENTS] = {};
+	int m_aAiInputChangedTick[NUM_DUMMIES][MAX_CLIENTS] = {};
+	float m_aAiLastSeenDist[NUM_DUMMIES][MAX_CLIENTS] = {};
+	struct SAiInputSig
+	{
+		bool m_Valid = false;
+		float m_PosX = 0.0f;
+		float m_VelX = 0.0f;
+		float m_VelY = 0.0f;
+		int m_HookState = 0;
+		int m_Angle = 0;
+		int m_AttackTick = 0;
+	};
+	SAiInputSig m_aAiLastInputSig[NUM_DUMMIES][MAX_CLIENTS] = {};
+	std::vector<CNetObj_PlayerInput> m_aAiSentHistory[NUM_DUMMIES];
+	bool m_aWbLowerRole[NUM_DUMMIES] = {false, false};
+	int m_aWbLowerHeldTick[NUM_DUMMIES] = {-10000, -10000};
+	int m_aWbWantSince[NUM_DUMMIES] = {-1, -1};
+
+	// Block PvP Assist state & visuals (50Hz tick-locked)
+	struct SBlockAssistTickCache
+	{
+		int m_Tick = -1;
+		bool m_SetDir = false;
+		int m_Dir = 0;
+		bool m_SetJump = false;
+		int m_Jump = 0;
+		bool m_SetHook = false;
+		int m_Hook = 0;
+		bool m_SetAim = false;
+		int m_TargetX = 0;
+		int m_TargetY = 0;
+		bool m_SetWeapon = false;
+		int m_WantedWeapon = 0;
+		bool m_CancelFire = false;
+	};
+	SBlockAssistTickCache m_aBlockAssistCache[NUM_DUMMIES];
+	int m_aBlockAssistCooldown[NUM_DUMMIES] = {0, 0};
+	bool m_aBlockAssistNeedRelease[NUM_DUMMIES] = {false, false};
+	int m_aBlockAssistRestoreWeapon[NUM_DUMMIES] = {-1, -1};
+	int m_aBlockAssistRestoreTimer[NUM_DUMMIES] = {0, 0};
+	bool m_aAutoThrowHoldRelease[NUM_DUMMIES] = {false, false};
+	bool m_AssistHasLethal = false;
+	bool m_AssistGuaranteed = false;
+	vec2 m_AssistFreezePos = vec2(0.0f, 0.0f);
+	std::vector<vec2> m_vAssistArc;
+	int m_AssistDangerCid = -1;
+	vec2 m_AssistDangerPos = vec2(0.0f, 0.0f);
 
 private:
 	int m_aFireCooldown[NUM_DUMMIES];
 	bool m_aNeedReleaseFire[NUM_DUMMIES];
 	int m_aSelfUnfreezeFiring[NUM_DUMMIES];
+	bool m_aSelfUnfreezeFiredThisTick[NUM_DUMMIES] = {false, false};
 	vec2 m_aSelfUnfreezeAim[NUM_DUMMIES];
 	int m_DummyFireCooldown;
 	bool m_DummyNeedReleaseFire;
@@ -262,6 +378,11 @@ private:
 
 	// Key hold states
 	bool m_aAvoidFreezeKeyHeld[NUM_DUMMIES];
+	bool m_aRespawnTransit[NUM_DUMMIES] = {false, false};
+	bool m_aAvoidWasAlive[NUM_DUMMIES] = {false, false};
+	vec2 m_aAvoidLastPos[NUM_DUMMIES] = {vec2(0.0f, 0.0f), vec2(0.0f, 0.0f)};
+	vec2 m_aAvoidSpawnPos[NUM_DUMMIES] = {vec2(0.0f, 0.0f), vec2(0.0f, 0.0f)};
+	int m_aAvoidSpawnTick[NUM_DUMMIES] = {0, 0};
 	bool m_aAimbotKeyHeld[NUM_DUMMIES];
 	bool m_aAutoUnfreezeKeyHeld[NUM_DUMMIES];
 	bool m_aSelfUnfreezeKeyHeld[NUM_DUMMIES];

@@ -54,6 +54,7 @@ void CControls::ResetInput(int Dummy)
 
 	m_aInputDirectionLeft[Dummy] = 0;
 	m_aInputDirectionRight[Dummy] = 0;
+	m_aArgonFireOffset[Dummy] = 0;
 	// bestclient
 	GameClient()->m_SnapTap.Reset(Dummy);
 	// bestclient
@@ -248,6 +249,17 @@ int CControls::SnapInput(int *pData)
 	// we freeze the input if chat or menu is activated
 	if(!(m_aInputData[g_Config.m_ClDummy].m_PlayerFlags & PLAYERFLAG_PLAYING))
 	{
+		// Typing a local bot command must not interrupt a jump or release a hook.
+		const int Conn = g_Config.m_ClDummy;
+		CNetObj_PlayerInput Bot = m_aLastData[Conn];
+		if(Client()->State() == IClient::STATE_ONLINE && GameClient()->m_Argon.HandleMainBlocker(&Bot, Conn))
+		{
+			m_aLastData[Conn] = Bot;
+			m_aArgonFireOffset[Conn] = m_aInputData[Conn].m_Fire;
+			m_LastSendTime = time_get();
+			mem_copy(pData, &Bot, sizeof(Bot));
+			return sizeof(Bot);
+		}
 		if(!GameClient()->m_GameInfo.m_BugDDRaceInput)
 			ResetInput(g_Config.m_ClDummy);
 
@@ -360,39 +372,85 @@ int CControls::SnapInput(int *pData)
 			m_aInputData[g_Config.m_ClDummy].m_TargetY = (int)(std::cos(t * 3) * 100.0f);
 		}
 
-		if(Client()->State() == IClient::STATE_ONLINE && GameClient()->m_Snap.m_pLocalCharacter)
+		const int Dummy = g_Config.m_ClDummy;
+		const int RawFire = m_aInputData[Dummy].m_Fire;
+		const int RawFireDelta = (RawFire - m_aArgonFireOffset[Dummy]) & INPUT_STATE_MASK;
+		m_aArgonFireOffset[Dummy] = RawFire;
+
+		CNetObj_PlayerInput OutInput = m_aInputData[Dummy];
+		int BaseFire = m_aLastData[Dummy].m_Fire;
+		if(RawFireDelta > 0)
 		{
-			GameClient()->m_Argon.HandleAvoidFreeze(&m_aInputData[g_Config.m_ClDummy], g_Config.m_ClDummy);
-			GameClient()->m_Argon.HandleAutoUnfreeze(&m_aInputData[g_Config.m_ClDummy], g_Config.m_ClDummy);
-			GameClient()->m_Argon.HandleRocketSave(&m_aInputData[g_Config.m_ClDummy], g_Config.m_ClDummy);
-			GameClient()->m_Argon.HandleAimbot(&m_aInputData[g_Config.m_ClDummy], g_Config.m_ClDummy);
-			GameClient()->m_Argon.HandleMainBlocker(&m_aInputData[g_Config.m_ClDummy], g_Config.m_ClDummy);
-			GameClient()->m_Argon.UpdateMainTrail(&m_aInputData[g_Config.m_ClDummy], g_Config.m_ClDummy);
-			GameClient()->m_Argon.HandleInputFeatures(&m_aInputData[g_Config.m_ClDummy], g_Config.m_ClDummy);
-			GameClient()->m_Argon.m_Tas.HandleInput(&m_aInputData[g_Config.m_ClDummy], g_Config.m_ClDummy);
+			if(RawFireDelta == 1 && (RawFire & 1) == 0 && (BaseFire & 1) == 0)
+			{
+				// Release of a previously cancelled click: keep even without generating a phantom press
+			}
+			else if(RawFireDelta == 1 && (RawFire & 1) != 0 && (BaseFire & 1) != 0)
+			{
+				BaseFire = (BaseFire + 2) & INPUT_STATE_MASK;
+			}
+			else
+			{
+				BaseFire = (BaseFire + RawFireDelta) & INPUT_STATE_MASK;
+			}
+		}
+		OutInput.m_Fire = BaseFire;
+
+		if(Client()->State() == IClient::STATE_ONLINE)
+		{
+			if(GameClient()->m_Argon.HandleMainBlocker(&OutInput, Dummy))
+			{
+				Send = true;
+			}
+			else if(GameClient()->m_Snap.m_pLocalCharacter)
+			{
+				GameClient()->m_Argon.HandleMainAutoAled(&OutInput, Dummy);
+				GameClient()->m_Argon.HandleAutoUnfreeze(&OutInput, Dummy);
+				GameClient()->m_Argon.HandleRocketSave(&OutInput, Dummy);
+				GameClient()->m_Argon.HandleAimbot(&OutInput, Dummy);
+				GameClient()->m_Argon.HandleInputFeatures(&OutInput, Dummy);
+				GameClient()->m_Argon.HandleBlockAssist(&OutInput, Dummy);
+				GameClient()->m_Argon.HandleAvoidFreeze(&OutInput, Dummy);
+			}
+			if(GameClient()->m_Snap.m_pLocalCharacter)
+			{
+				GameClient()->m_Argon.UpdateMainTrail(&OutInput, Dummy);
+				GameClient()->m_Argon.m_Tas.HandleInput(&OutInput, Dummy);
+			}
 		}
 
 		if(GameClient()->m_Argon.m_Tas.IsRecording() || GameClient()->m_Argon.m_Tas.IsPlaying())
 			Send = true;
 
 		// check if we need to send input
-		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Direction != m_aLastData[g_Config.m_ClDummy].m_Direction;
-		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Jump != m_aLastData[g_Config.m_ClDummy].m_Jump;
-		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Fire != m_aLastData[g_Config.m_ClDummy].m_Fire;
-		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Hook != m_aLastData[g_Config.m_ClDummy].m_Hook;
-		Send = Send || m_aInputData[g_Config.m_ClDummy].m_WantedWeapon != m_aLastData[g_Config.m_ClDummy].m_WantedWeapon;
-		Send = Send || m_aInputData[g_Config.m_ClDummy].m_NextWeapon != m_aLastData[g_Config.m_ClDummy].m_NextWeapon;
-		Send = Send || m_aInputData[g_Config.m_ClDummy].m_PrevWeapon != m_aLastData[g_Config.m_ClDummy].m_PrevWeapon;
+		Send = Send || OutInput.m_Direction != m_aLastData[g_Config.m_ClDummy].m_Direction;
+		Send = Send || OutInput.m_Jump != m_aLastData[g_Config.m_ClDummy].m_Jump;
+		Send = Send || OutInput.m_Fire != m_aLastData[g_Config.m_ClDummy].m_Fire;
+		Send = Send || OutInput.m_Hook != m_aLastData[g_Config.m_ClDummy].m_Hook;
+		Send = Send || OutInput.m_WantedWeapon != m_aLastData[g_Config.m_ClDummy].m_WantedWeapon;
+		Send = Send || OutInput.m_NextWeapon != m_aLastData[g_Config.m_ClDummy].m_NextWeapon;
+		Send = Send || OutInput.m_PrevWeapon != m_aLastData[g_Config.m_ClDummy].m_PrevWeapon;
 		Send = Send || time_get() > m_LastSendTime + time_freq() / 25; // send at least 25 Hz
-		Send = Send || (GameClient()->m_Snap.m_pLocalCharacter && GameClient()->m_Snap.m_pLocalCharacter->m_Weapon == WEAPON_NINJA && (m_aInputData[g_Config.m_ClDummy].m_Direction || m_aInputData[g_Config.m_ClDummy].m_Jump || m_aInputData[g_Config.m_ClDummy].m_Hook));
+		Send = Send || (GameClient()->m_Snap.m_pLocalCharacter && GameClient()->m_Snap.m_pLocalCharacter->m_Weapon == WEAPON_NINJA && (OutInput.m_Direction || OutInput.m_Jump || OutInput.m_Hook));
 		// bestclient
 		if(GameClient()->m_FastPractice.Enabled())
 			Send = true;
 		// bestclient
+
+		// copy and return size
+		m_aLastData[g_Config.m_ClDummy] = OutInput;
+
+		if(!Send)
+			return 0;
+
+		m_LastSendTime = time_get();
+		mem_copy(pData, &OutInput, sizeof(OutInput));
+		return sizeof(OutInput);
 	}
 
-	// copy and return size
+	// copy and return size (non-playing path)
 	m_aLastData[g_Config.m_ClDummy] = m_aInputData[g_Config.m_ClDummy];
+	m_aArgonFireOffset[g_Config.m_ClDummy] = m_aInputData[g_Config.m_ClDummy].m_Fire;
 
 	if(!Send)
 		return 0;

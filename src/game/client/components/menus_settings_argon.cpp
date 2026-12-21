@@ -629,7 +629,7 @@ void CMenus::RenderSettingsArgonProtection(CUIRect MainView)
 		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAutoUnfreeze, "Master Auto Unfreeze", "Автоматический анфриз напарника лазером и молотом.", "Master toggle for Argon Client auto unfreeze automation.");
 		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonSelfAutoUnfreeze, "Self Auto Unfreeze", "Расчёт рикошета лазера при прыжках через фриз и аледах.", "Simulates exact trajectory and fires laser ricochet so it arrives the moment you cross out of freeze.");
 		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAutoAled, "Auto Aled", "Спасение напарника молотом за 1 пиксель до линии фриза.", "Automatically equips hammer and boosts partner upwards right before hitting a 1-line freeze pit.");
-		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAvoidFreeze, "Avoid Freeze Protection", "Остановка перед краем и защита от случайного шага во фриз.", "Calculates map physics and stopping distance. Prevents walking or falling into freeze.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAvoidFreeze, "Avoid Freeze Protection", "Тормозит у края фриза и компенсирует тягу, когда держишь игрока хуком.", "Brakes at freeze edges and compensates for the pull when hooking another tee.");
 		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAvoidFreezeStartIgnore, "Ignore Freeze Near Start", "Разрешать шаг во фриз возле стартовой зоны спидрана.", "Allows entering freeze within N tiles of speedrun start line.");
 		DoArgonCardRowSlider(&Card, &g_Config.m_ClArgonAutoUnfreezePredTicks, 10, 50, "Unfreeze Prediction Ticks", "Глубина тиков предсказания физики траектории.", " ticks", "Physics simulation lookahead ticks for calculating freeze exit and ricochet angle.");
 		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAutoUnfreezeFriends, "Auto Unfreeze Friends", "Сайлент анфриз друзей из списка DDNet лазером.", "Automatically unfreezes DDNet friends using Laser with silent aimbot.");
@@ -821,11 +821,35 @@ void CMenus::RenderSettingsArgonCombat(CUIRect MainView)
 		DoArgonCardRowSlider(&Card, &g_Config.m_ClArgonAimbotHookFov, 10, 360, "Hook FOV", "Угол обзора для хука.", "°", "FOV angle for hook aimbot.");
 	}
 
-	// Card 4: Blocker Bot & Bodyguard (15 rows -> 549px)
+	// Card 4: Blocker Bot & Bodyguard
 	{
-		CUIRect Card = BeginArgonCard(&RightColumn, 549.0f, "Blocker Bot & Bodyguard Defense");
-		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonDummyBlocker, "Dummy Blocker Bot", "Дамми защищает основу от атак, хукает и блокирует врагов.", "Dummy rushes in when someone attacks or hooks main, paths with A*, and neutralizes the enemy.");
-		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockBot, "Main Player Blocker Bot", "Автономный бот-блокер для основного персонажа.", "Enables autonomous block bot for the main character.");
+		CUIRect Card = BeginArgonCard(&RightColumn, 867.0f, "Blocker Bot & Bodyguard Defense");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonDummyBlocker, "Dummy Blocker Bot", "Дамми играет через DDNet-AI. Команды в чате — !ai dummy where и !ai dummy stats.", "Runs DDNet-AI on the dummy. Use !ai dummy where and !ai dummy stats in chat.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockBot, "Main Player Blocker Bot", "DDNet-AI управляет основой. Команда !ai help покажет список команд.", "Runs DDNet-AI on the active tee. Use !ai help to list the local commands.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAiThirdBot, "3rd Bot (Direct UDP)", "Запускает 3-го бота на текущий сервер (макс. 3 игрока с одного IP). Управление в чате: !ai 3 where / !ai 3 wb left / !ai 3 target <ник> / !ai 3 stop.", "Spawns a 3rd DDNet-AI bot on the current server (max 3 per IP). Control via !ai 3 <cmd>.");
+		DoArgonCardRowSlider(&Card, &g_Config.m_ClArgonAiThirdMode, 0, 4, "3rd Bot Mode", "Режим 3-го бота: 0=Guard, 1=Вся карта, 2=Левое ВБ, 3=Правое ВБ, 4=Авто ВБ (ник: cl_argon_ai_third_name).", "", "3rd bot mode: 0=Guard, 1=Full Map Fight, 2=Left WB, 3=Right WB, 4=Auto WB.");
+		{
+			CUIRect Row, Title, Buttons, Stable, Experimental;
+			Card.HSplitTop(34.0f, &Row, &Card);
+			RenderCardRowDivider(Row);
+			Row.Margin(4.0f, &Row);
+			Row.VSplitRight(164.0f, &Title, &Buttons);
+			Buttons.VMargin(2.0f, &Buttons);
+			Buttons.VSplitLeft(65.0f, &Stable, &Experimental);
+			Ui()->DoLabel(&Title, "DDNet-AI Version", 11.5f, TEXTALIGN_ML);
+			static CButtonContainer s_Stable, s_Experimental;
+			if(DoButton_Menu(&s_Stable, "Stable", !g_Config.m_ClArgonAiExperimental, &Stable, BUTTONFLAG_LEFT, nullptr, IGraphics::CORNER_L))
+				g_Config.m_ClArgonAiExperimental = 0;
+			if(DoButton_Menu(&s_Experimental, "Experimental", g_Config.m_ClArgonAiExperimental, &Experimental, BUTTONFLAG_LEFT, nullptr, IGraphics::CORNER_R))
+				g_Config.m_ClArgonAiExperimental = 1;
+			GameClient()->m_Tooltips.DoToolTip(&s_Experimental, &Row, "Stable — обычный DDNet-AI. Experimental — дополнительный расчёт боя у фриза. Версия общая для основы и дамми.");
+		}
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAiFinishBlock, "Finish Block Target", "Дожимает заблокированную цель до полного фриза, не переключаясь на других игроков (кроме защиты от чужого хука).", "Stays committed to finishing the current target into freeze instead of switching mid-block (still defends against third-party hooks).");
+		DoArgonCardRowSlider(&Card, &g_Config.m_ClArgonAiMode, 0, 4, "DDNet-AI Mode", "0=Bodyguard, 1=Вся карта, 2=Левое ВБ, 3=Правое ВБ, 4=Авто ВБ (также !wb left/right/auto, !roam, !guard).", "", "0=Bodyguard, 1=Full Map Fight, 2=Left WB, 3=Right WB, 4=Auto WB.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAiStrong, "DDNet-AI Strong (1v1)", "Расширенный поиск DDNet-AI с расчётом бросков, раскачки и хука.", "DDNet-AI Strong search with throw lines, wall swings and hook planning.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAiAutoRespawn, "DDNet-AI Auto Respawn", "Авто-респавн (+ /kill fallback) при фризе, дип-фризе или застревании на пути к ВБ (основа + дамми).", "Automatically respawns (with /kill fallback) when frozen, deep-frozen, or stuck on route to WB.");
+		DoArgonCardRowSlider(&Card, &g_Config.m_ClArgonAiRespawnSec, 1, 20, "Auto Respawn Delay", "Через сколько секунд во фризе бот делает респавн.", " s", "Seconds frozen before triggering auto respawn.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAiHammerHelper, "Hammer Helper (Aled)", "Алед молотком: бот расфриживает и выбивает напарника от края фриза при переходе на ВБ или в бою.", "Bot Hammer Helper (Aled): unfreezes or knocks partner out of freeze with hammer.");
 		DoArgonCardRowSlider(&Card, &g_Config.m_ClArgonDummyBlockerRadius, 200, 3000, "Blocker Radius", "Дистанция обнаружения и защиты.", " px", "Detection radius for dummy blocker in game units.");
 		DoArgonCardRowSlider(&Card, &g_Config.m_ClArgonBlockPriority, 0, 2, "Target Priority", "Приоритет: ближайший (0), минимум HP (1), прицел (2).", "", "Target selection priority.");
 		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockAutoHammer, "Auto Hammer", "Автоматические удары молотом по заблокированному врагу.", "Auto hammer target in blocker mode.");
@@ -844,6 +868,22 @@ void CMenus::RenderSettingsArgonCombat(CUIRect MainView)
 
 		static CButtonContainer s_BtnReaderDummyBlockHold, s_BtnClearDummyBlockHold;
 		DoArgonCardRowKey(&Card, "+argon_dummy_blocker", "Dummy Blocker Key", "Клавиша удержания режима телохранителя.", &s_BtnReaderDummyBlockHold, &s_BtnClearDummyBlockHold, "Hold key to activate dummy blocker combat.");
+	}
+
+	// Card 5: Block PvP Assist (Copy Love Box) (11 rows -> 439px)
+	{
+		CUIRect Card = BeginArgonCard(&RightColumn, 439.0f, "Block PvP Assist (Copy Love Box)");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockKillHammer, "Auto Freeze Hammer", "Сам бьёт молотком в тик, когда физика точно предсказывает улет врага во фриз.", "Auto-hammers an enemy the exact tick DDNet physics predicts a guaranteed freeze landing.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockAutoThrow, "Auto Hook Throw / Combo", "Отпускает хук (или бьёт молотом с хука) ровно в момент гарантированного броска во фриз.", "Automatically releases hook or executes hook+hammer combo when enemy trajectory lands in freeze.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockAntiHook, "Anti-Hook Counter", "Мгновенно отбивает молотком или прыгает, когда враг захукал и тянет тебя во фриз.", "Instantly counter-hammers or jumps to escape when an enemy hooks you toward freeze.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockEdgeGuard, "Edge Guard Assist", "Мягко тормозит у края фриза в размене, не мешая перепрыгивать.", "Brakes before stepping straight into freeze during edge fights while allowing jumps.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockNoAccidentalUnfreeze, "No Accidental Unfreeze", "Блокирует случайный клик молотком, который бы разморозил уже замороженного врага.", "Cancels accidental manual hammer swings that would unfreeze an enemy you just froze.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockFreezeShield, "DDNet-AI Freeze Shield", "Щит движения Guard() из ddnet-ai: вмешивается в последнюю миллисекунду, только если без него нет выхода из фриза.", "ddnet-ai 2-tick escape shield for manual movement; only intervenes when no safe escape would remain.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockAirDodge, "Air-Strafe Freeze Dodge", "Когда тебя подбили молотом в сторону фриза — сам выкручивает стрейф и жмёт дабл-джамп на возврат.", "Auto air-strafes away from freeze and times air-jump when knocked toward freeze.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockWallSave, "Auto Wall Rescue Hook", "Когда падаешь во фриз без прыжка — ищет по физике безопасный хук за стену/потолок и вытаскивает.", "Physics-verified ceiling/wall hook rescue when falling into freeze without air-jump.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockHammerDodge, "Lethal Hammer Dodge", "Авто-уворот/прыжок, когда враг вышел на смертельный угол молота, скидывающий тебя во фриз.", "Automatically micro-dodges or jumps when an enemy has a lethal hammer angle into freeze.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockTubeCross, "Auto CLB Tube Swing", "На Copy Love Box сам перелетает фриз-трубу в ВБ (физика ddnet-ai), когда идёшь к краю трубы.", "Executes ddnet-ai physics tube crossing on Copy Love Box when walking toward the left or right tube.");
+		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonBlockAssistVisuals, "Freeze-Throw Visuals", "Зелёная дуга гарантированного фриз-удара на враге + красное кольцо, если молот врага убьёт тебя.", "Draws green freeze-throw arcs on enemies and red threat rings when enemy hammer would freeze you.");
 	}
 
 	const float RightColumnEndY = RightColumn.y;

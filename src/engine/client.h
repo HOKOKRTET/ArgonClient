@@ -416,6 +416,8 @@ public:
 	virtual void OnInit() = 0;
 	virtual void InvalidateSnapshot() = 0;
 	virtual void OnNewSnapshot(bool DummySwapped) = 0;
+	// Validated server state for this connection, before display interpolation.
+	virtual void OnServerSnapshot(int Conn, int Tick, const CSnapshot *pSnap) = 0;
 	virtual void OnEnterGame() = 0;
 	virtual void OnShutdown() = 0;
 	virtual void OnRender() = 0;

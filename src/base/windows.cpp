@@ -112,8 +112,6 @@ CWindowsComLifecycle::~CWindowsComLifecycle()
 CWindowsPerformanceEnabler::CWindowsPerformanceEnabler()
 {
 	timeBeginPeriod(1);
-	SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
-	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 }
 
 CWindowsPerformanceEnabler::~CWindowsPerformanceEnabler()
