@@ -47,8 +47,14 @@ CChat::CLine::CLine()
 
 void CChat::CLine::Reset(CChat &This)
 {
-	This.TextRender()->DeleteTextContainer(m_TextContainerIndex);
-	This.Graphics()->DeleteQuadContainer(m_QuadContainerIndex);
+	if(This.TextRender())
+		This.TextRender()->DeleteTextContainer(m_TextContainerIndex);
+	else
+		m_TextContainerIndex.Reset();
+	if(This.Graphics())
+		This.Graphics()->DeleteQuadContainer(m_QuadContainerIndex);
+	else
+		m_QuadContainerIndex = -1;
 	m_Initialized = false;
 	m_Time = 0;
 	m_aText[0] = '\0';
@@ -123,8 +129,14 @@ void CChat::RebuildChat()
 	{
 		if(!Line.m_Initialized)
 			continue;
-		TextRender()->DeleteTextContainer(Line.m_TextContainerIndex);
-		Graphics()->DeleteQuadContainer(Line.m_QuadContainerIndex);
+		if(TextRender())
+			TextRender()->DeleteTextContainer(Line.m_TextContainerIndex);
+		else
+			Line.m_TextContainerIndex.Reset();
+		if(Graphics())
+			Graphics()->DeleteQuadContainer(Line.m_QuadContainerIndex);
+		else
+			Line.m_QuadContainerIndex = -1;
 		// recalculate sizes
 		Line.m_aYOffset[0] = -1.0f;
 		Line.m_aYOffset[1] = -1.0f;
@@ -275,8 +287,10 @@ void CChat::AddColoredLine(const char *pLine, ColorRGBA Color, bool PlaySystemSo
 	Line.m_CustomColor = Color;
 	Line.m_BcCopyAsLoad = CopyAsLoad;
 	Line.m_aName[0] = '\0';
-	TextRender()->DeleteTextContainer(Line.m_TextContainerIndex);
-	Graphics()->DeleteQuadContainer(Line.m_QuadContainerIndex);
+	if(TextRender())
+		TextRender()->DeleteTextContainer(Line.m_TextContainerIndex);
+	if(Graphics())
+		Graphics()->DeleteQuadContainer(Line.m_QuadContainerIndex);
 	Line.m_TextContainerIndex.Reset();
 	Line.m_QuadContainerIndex = -1;
 	Line.m_aYOffset[0] = -1.0f;
@@ -1170,8 +1184,14 @@ void CChat::AddLine(int ClientId, int Team, const char *pLine)
 		PreviousLine.m_CustomColor == CustomColor)
 	{
 		PreviousLine.m_TimesRepeated++;
-		TextRender()->DeleteTextContainer(PreviousLine.m_TextContainerIndex);
-		Graphics()->DeleteQuadContainer(PreviousLine.m_QuadContainerIndex);
+		if(TextRender())
+			TextRender()->DeleteTextContainer(PreviousLine.m_TextContainerIndex);
+		else
+			PreviousLine.m_TextContainerIndex.Reset();
+		if(Graphics())
+			Graphics()->DeleteQuadContainer(PreviousLine.m_QuadContainerIndex);
+		else
+			PreviousLine.m_QuadContainerIndex = -1;
 		PreviousLine.m_Time = time();
 		PreviousLine.m_aYOffset[0] = -1.0f;
 		PreviousLine.m_aYOffset[1] = -1.0f;
@@ -1417,8 +1437,14 @@ void CChat::OnPrepareLines(float y)
 		if(Line.m_TextContainerIndex.Valid() && Line.m_aYOffset[OffsetType] >= 0.0f && !ForceRecreate) // bestclient
 			continue;
 
-		TextRender()->DeleteTextContainer(Line.m_TextContainerIndex);
-		Graphics()->DeleteQuadContainer(Line.m_QuadContainerIndex);
+		if(TextRender())
+			TextRender()->DeleteTextContainer(Line.m_TextContainerIndex);
+		else
+			Line.m_TextContainerIndex.Reset();
+		if(Graphics())
+			Graphics()->DeleteQuadContainer(Line.m_QuadContainerIndex);
+		else
+			Line.m_QuadContainerIndex = -1;
 
 		char aClientId[16] = "";
 		if(g_Config.m_ClShowIds && Line.m_ClientId >= 0 && Line.m_aName[0] != '\0')
