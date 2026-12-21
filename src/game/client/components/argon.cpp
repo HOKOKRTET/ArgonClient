@@ -1875,22 +1875,22 @@ bool CArgon::OnChatCommand(const char *pLine)
 			if(str_startswith_nocase(pRest, "left") || str_startswith_nocase(pRest, "l"))
 			{
 				g_Config.m_ClArgonAiMode = 2;
-				Notify("DDNet-AI Mode: LEFT WB (Левое ВБ)", ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f));
+				Notify("DDNet-AI Mode: LEFT WB", ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f));
 			}
 			else if(str_startswith_nocase(pRest, "right") || str_startswith_nocase(pRest, "r"))
 			{
 				g_Config.m_ClArgonAiMode = 3;
-				Notify("DDNet-AI Mode: RIGHT WB (Правое ВБ)", ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f));
+				Notify("DDNet-AI Mode: RIGHT WB", ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f));
 			}
 			else if(str_startswith_nocase(pRest, "auto"))
 			{
 				g_Config.m_ClArgonAiMode = 4;
-				Notify("DDNet-AI Mode: AUTO WB (Авто ВБ)", ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f));
+				Notify("DDNet-AI Mode: AUTO WB", ColorRGBA(0.3f, 0.9f, 1.0f, 1.0f));
 			}
 			else if(str_startswith_nocase(pRest, "off") || str_startswith_nocase(pRest, "map") || str_startswith_nocase(pRest, "all"))
 			{
 				g_Config.m_ClArgonAiMode = 1;
-				Notify("DDNet-AI Mode: FULL MAP FIGHT (Вся карта)", ColorRGBA(0.3f, 1.0f, 0.5f, 1.0f));
+				Notify("DDNet-AI Mode: FULL MAP FIGHT", ColorRGBA(0.3f, 1.0f, 0.5f, 1.0f));
 			}
 			else
 			{

@@ -1,0 +1,719 @@
+[
+ {
+  "id": "2026.12.05",
+  "ru": [
+   "Рейс: готовый маршрут для карты 2+2=green идёт вместе с ботом. Готовых маршрутов теперь 9: Fly out of hell, Fly to the Legends 2, Flappy Bird, Cavity, Old Style, Verification 2, Verification 3.3, Buckle Up, 2+2=green.",
+   "В окне на компьютере в «Тестовых функциях» три новых переключателя для соло-рейса. Каждый выключен по умолчанию и читается при запуске бота; с выключенными поиск маршрута идёт как раньше. Это пробы: что каждая показала в проверках, написано ниже.",
+   "«Соло-рейс: заход за оружием»: когда поиск маршрута встал у стены, бот пробует путь через оружие в стороне от трассы и возвращается, если это не помогло. В проверке на карте 2+2=green без готового маршрута бот сам свернул к гранате примерно на 9-й минуте поиска, досчитал маршрут ещё минут через 6 и прошёл карту на сервере за 59,66 с.",
+   "«Соло-рейс: новые приёмы старта»: поиск пробует новые способы разбега и выхода со старта. В проверках поиска без сервера на картах Grid и Hermit старт нашёлся (раньше не находился), на Sunburst нашёлся быстрее, на Alpha чуть медленнее; целого маршрута на новой карте с ними пока нет, в игре не проверено.",
+   "«Соло-рейс по часам сервера»: карты с драггерами, плазменными турелями и движущимися лазерами бот ищет и бежит по часам сервера, а не без них. В живой проверке на карте Heraconx бот сверил часы с сервером и раз за разом повторял найденную часть маршрута, но эта часть кончается у стены, не доходя до драггеров: целого маршрута и финиша с ним пока нет.",
+   "В клиенте есть телеметрия (выключается в настройках)."
+  ],
+  "en": [
+   "Race: a ready route for the map 2+2=green comes with the bot. There are 9 ready routes now: Fly out of hell, Fly to the Legends 2, Flappy Bird, Cavity, Old Style, Verification 2, Verification 3.3, Buckle Up, 2+2=green.",
+   "The window on a computer has three new switches for the solo race under \"Test features\". Each is off by default and read when the bot starts; with them off the route search works as before. These are trials: what each showed in the checks is said below.",
+   "\"Solo race: detour for a weapon\": when the route search stops at a wall, the bot tries a way through a weapon off the course and comes back when that does not help. In a check on 2+2=green with no ready route the bot turned to the grenade by itself after about 9 minutes of search, had the whole route about 6 minutes later and finished the map on a server in 59.66 s.",
+   "\"Solo race: new start moves\": the search tries new run-ups and ways off the start. In checks of the search without a server the start was found on Grid and Hermit (it was not before), sooner on Sunburst and a little later on Alpha; no whole route on a new map has come of them yet, and nothing was checked in a game.",
+   "\"Solo race on the server's clock\": maps with draggers, plasma turrets and moving lasers are searched and run on the server's clock instead of without them. In a live check on the map Heraconx the bot matched the server's clock and replayed the found part of its route run after run, but that part ends at a wall before the draggers: there is no whole route and no finish with it yet.",
+   "The client has telemetry (can be turned off in the settings)."
+  ]
+ },
+ {
+  "id": "2026.12.04",
+  "ru": [
+   "Рейс: бот один проходит DDRace-карту от старта до финиша, второй бот не нужен. Режим включён сразу: на рейс-карте нажми кнопку «Рейс» или напиши !style ddrace. Готовый маршрут идёт вместе с ботом для 8 карт: Fly out of hell, Fly to the Legends 2, Flappy Bird, Cavity, Old Style, Verification 2, Verification 3.3, Buckle Up. На остальных картах бот ищет маршрут сам, бегает найденную часть и ищет дальше; сложные карты он пока обычно не проходит до конца. Выключается в настройках окна («Режимы игры») или !solorace off.",
+   "Рейс с дамми (бета): на карте с готовым маршрутом на двоих (Apex, Catharsis) и с включённым вторым ботом кнопка режима называется «Рейс с дамми» и запускает двоих. Боты входят в команду, закрывают её и проходят карту вдвоём: Apex за 8:25, Catharsis (Insane) за 4:11 на локальном сервере. Маршруты проигрываются тик в тик и требуют стабильного соединения (опоздавшее нажатие срывает забег, и он начинается заново). Выключается в настройках окна или !ddrace off.",
+   "Режим gores вышел из теста и включён по умолчанию. Кнопка режима появляется, когда на карте есть gores-трасса; в окне он в разделе «Режимы игры», !gores off выключает.",
+   "Защита: игрок с ником, который начинается с «!», «?» или «/», больше не может получить управление ботом через «ник в чат» или Tab (ник вставляется после @), и обрезанная карта на сервере больше не роняет бота. Спасибо Mikelteller4 за эти находки.",
+   "Ещё одна проверка безопасности: код для входа с телефона теперь из 10 знаков (вида ABCD-EFGH-JK), каждое следующее закрытие входа после неверных кодов вдвое дольше (до суток), кнопка «Новый код» открывает вход сразу. Размер скачиваемой карты ограничен, а странное название сервера в списке больше не сбивает окно.",
+   "Симулятор бота точнее повторяет сервер DDNet: он читает настройки карты (задержку фриза, выключенные удары и другие) и считает двери и кнопки, лазеры карты, пули безумного дробовика, хук-телепорты и ниндзю, а теперь и драггеры, взрывной безумный дробовик, движущиеся предметы, телепорты для выстрелов, телепорт-оружие и плазменные турели. Так найденный ботом маршрут ближе к тому, как игра идёт на сервере.",
+   "Если на карте что-то идёт по часам сервера (драггеры, плазменные турели, движущиеся предметы, движущиеся лазеры и пули), режим gores и рейс с дамми прямо говорят, что эту карту пока не играют. Соло-рейс говорит об этом одной строкой и ищет маршрут без этих предметов: там забег может сорваться.",
+   "Поиск маршрута показывает, как он идёт: сколько трассы уже пройдено, что он сейчас делает, сколько ищет и, когда это можно честно оценить, сколько осталось. Если поиск застрял на участке, это видно. !solvechat on пишет об этом в игровой чат (по умолчанию выключено).",
+   "Ник, клан и скин со страницы бота меняются сразу, без перезапуска (со вторым ботом ник и клан после перезапуска). Для остальных настроек вверху появляется полоса с кнопкой «Перезапустить сейчас», а !restart перезапускает бота с новыми настройками, не закрывая программу.",
+   "ВБ на Multeasymap: бот сам идёт от спавна через нуб-фильтр, оба телепорта и верхний коридор на арену и держит её (!wb). На очень слабом ПК проход может сорваться.",
+   "Сообщение игрокам о том, где скачать бота: теперь раз в минуту в личку, каждому один раз. Когда писать в личку больше некому, бот пишет то же в общий чат не чаще раза в 3 минуты и только если на сервере есть живой игрок; после ответа «stop» или «спам» молчит 10 минут. Выключается в настройках окна или !announce off.",
+   "На главной окна есть одно место для рекламы с пометкой «Реклама». Его текст приходит из файла на GitHub проекта (при запуске и не чаще раза в 6 часов, без идентификаторов); с --offline ничего не запрашивается.",
+   "Android (тестовая сборка): в релизе есть приложение ddnet-ai-android-test.apk, оно запускает бота прямо на телефоне (Android 8.0 и новее, только 64-битные ARM-телефоны, около 41 МБ). Проверено только в эмуляторе Android 14: на настоящем телефоне его ещё никто не запускал, возможны ошибки. Сборка не обновляется сама: следующую версию нужно поставить поверх этой. На телефоне бот бережёт батарею: соло-рейс ищет маршрут не дольше 10 минут за заход на карту (!searchlimit меняет) и потом бегает найденное, при низком заряде поиск ждёт.",
+   "Исходники установщика (папка loader), Rust-версии симулятора (папка rust/ddsim) и приложения для Android (папка android) теперь лежат в репозитории на GitHub.",
+   "В клиенте есть телеметрия (выключается в настройках)."
+  ],
+  "en": [
+   "Race: the bot finishes a DDRace map alone, from the start to the finish, with no second bot. The mode is on from the start: on a race map press the \"Race\" button or say !style ddrace. A ready route comes with the bot for 8 maps: Fly out of hell, Fly to the Legends 2, Flappy Bird, Cavity, Old Style, Verification 2, Verification 3.3, Buckle Up. On other maps the bot searches for a route itself, runs the part it has found and keeps searching; it usually does not finish hard maps yet. Turn it off in the window's settings (\"Game modes\") or with !solorace off.",
+   "DDRace with dummy (beta): on a map with a ready route for two (Apex, Catharsis) and with the second bot on, the mode button reads \"DDRace with dummy\" and starts both. The two bots enter a team, lock it and finish the map together: Apex in 8:25, Catharsis (Insane) in 4:11 on a local server. The routes are played tick for tick and need a stable connection (a late input aborts the run and it starts again). Turn it off in the window's settings or with !ddrace off.",
+   "The gores mode is out of testing and on by default. The mode button shows when the map has a gores course; in the window it is under \"Game modes\", and !gores off turns it off.",
+   "Security: a player whose nick starts with \"!\", \"?\" or \"/\" can no longer take control of the bot through \"nick to chat\" or Tab completion (the nick goes in after an @), and a truncated map on a server no longer crashes the bot. Thanks to Mikelteller4 for these findings.",
+   "One more security pass: the code for signing in from a phone now has 10 characters (like ABCD-EFGH-JK), each new sign-in lock after wrong codes lasts twice as long (up to a day), and \"New code\" opens the sign-in at once. The size of a downloaded map is capped, and an odd server name in the list no longer throws the window off.",
+   "The bot's simulator follows the DDNet server more closely: it reads the map's settings (freeze delay, hits off and more) and models doors and buttons, map lasers, crazy shotgun bullets, hook teleporters and the ninja, and now also draggers, the exploding crazy shotgun, moving pickups, weapon teleporters, the telegun and plasma turrets. So a route the bot finds is closer to how the game runs on the server.",
+   "When something on a map runs on the server's clock (draggers, plasma turrets, moving pickups, moving lasers and bullets), the gores mode and the DDRace with dummy say plainly that they do not play this map yet. The solo race says so in one line and searches for a route without those things: a run can fail there.",
+   "The route search shows how it goes: how much of the course is done, what it is doing now, how long it has searched and, when it can be estimated honestly, how long is left. A search stuck on one section shows as stuck. !solvechat on puts this in the game chat (off by default).",
+   "Nick, clan and skin set on the bot's page apply at once, with no restart (with the second bot on, nick and clan after a restart). For the other settings a bar with \"Restart now\" shows at the top, and !restart restarts the bot with the new settings without closing the program.",
+   "WB on Multeasymap: the bot walks by itself from the spawn through the noob filter, both teleporters and the upper corridor to the arena and holds it (!wb). On a very weak PC the walk can fail.",
+   "The message telling players where to get the bot: now a private message every minute, each player once. When nobody is left to message, the bot posts the same line in the public chat at most once in 3 minutes and only while a real player is on the server; after a \"stop\" or \"spam\" answer it stays quiet for 10 minutes. Turn it off in the window's settings or with !announce off.",
+   "The window's home screen has one ad place, marked \"Ad\". Its text comes from a file on the project's GitHub (at launch and at most every 6 hours, with no identifiers); nothing is requested with --offline.",
+   "Android (test build): the release has the app ddnet-ai-android-test.apk, which runs the bot on the phone itself (Android 8.0 and later, 64-bit ARM phones only, about 41 MB). It was checked only in an Android 14 emulator: nobody has run it on a real phone yet, so expect bugs. The build does not update itself: install the next version over this one. On a phone the bot saves the battery: the solo race searches for a route for at most 10 minutes on one visit of a map (!searchlimit changes that) and then runs what it has found, and on a low battery the search waits.",
+   "The source of the installer (the loader folder), of the Rust simulator (rust/ddsim) and of the Android app (the android folder) is in the GitHub repository now.",
+   "The client has telemetry (can be turned off in the settings)."
+  ]
+ },
+ {
+  "id": "2026.11.21.2",
+  "ru": [
+   "Правила баг-баунти в SECURITY.md: суммы наград убраны, награда на усмотрение мейнтейнера. Отчёты об уязвимостях теперь принимаются только через приватный GitHub advisory, не на почту."
+  ],
+  "en": [
+   "Bug bounty rules in SECURITY.md: the reward amounts are removed; rewards are at the maintainer's discretion. Vulnerability reports are now accepted only through a private GitHub advisory, not by email."
+  ]
+ },
+ {
+  "id": "2026.11.21",
+  "ru": [
+   "Усиление защиты: бот больше не качает карту по http-адресу, который присылает сервер. Это скачивание шло мимо SOCKS5-прокси, и хост по этому адресу видел настоящий IP игрока, а сервер мог заставить бота слать запросы на сам компьютер игрока или в его локальную сеть. Теперь карта всегда приходит по игровому соединению, через прокси. Спасибо Mikelteller4 за эту находку.",
+   "Новые правила баг-баунти в SECURITY.md: уровни наград от Info до Critical, Hall of Fame. Если награда не нужна, напиши в письме «No bounty claimed», и хватит первых 6 пунктов отчёта."
+  ],
+  "en": [
+   "Security hardening: the bot no longer downloads a map from the HTTP address a server sends. That download went outside the SOCKS5 proxy, so the host behind the address saw the player's real IP, and a server could make the bot send requests to the player's own computer or local network. Maps now always come over the game connection, which goes through the proxy. Thanks to Mikelteller4 for this finding.",
+   "New bug bounty rules in SECURITY.md: reward tiers from Info to Critical, and a Hall of Fame. If you do not want a reward, write \"No bounty claimed\" in the email, and the first 6 items of the report are enough."
+  ]
+ },
+ {
+  "id": "2026.11.14",
+  "ru": [
+   "Горес быстрее: после первого маршрута бот в фоне ищет маршрут быстрее и переключается на него между забегами. AiP-Gores: сначала 1:50, после первого поиска 1:40.",
+   "Готовые маршруты: если для карты на диске маршрута нет, бот скачивает готовый из репозитория проекта (ветка routes), сам перепроверяет его на своём симуляторе и сразу едет. Из файла ничего не запускается; маршрут, который не прошёл проверку, выбрасывается, и бот решает карту сам.",
+   "Два бота на одной карте: второй бот больше не решает карту заново, а едет по маршруту первого. Пока на старте стоит другой бот и на сервере включены столкновения или хук, бот ждёт.",
+   "Маршрут начинается так, как сервер на самом деле ставит бота (на наименее занятый спавн), поэтому не сыпется, когда на сервере есть другие игроки. Бот, включённый далеко от старта, делает /kill, а не идёт через всю карту.",
+   "Решается больше карт: телепорты, тюн-зоны, фриз, который надо переждать, и полосы фриза, которые размораживают только с одной стороны. Из 40 тестовых карт KoG Hard проходятся 28 (было 23).",
+   "Исправлено: в режиме слабого ПК горес-маршрут никогда не решался и бот стоял. Реконнект на ту же карту больше не сбрасывает поиск, упавший поток поиска перезапускается, два бота больше не портят файл маршрута, записывая его одновременно."
+  ],
+  "en": [
+   "Faster gores: after the first route the bot keeps looking for a faster one in the background and switches to it between runs. AiP-Gores: 1:50 at first, 1:40 after the first search.",
+   "Ready routes: when a map has no route on disk, the bot downloads a ready one from the project's repository (the routes branch), checks it on its own simulator and plays it at once. Nothing in the file is run; a route that fails the check is thrown away and the bot solves the map itself.",
+   "Two bots on one map: the second bot no longer solves the map again, it plays the first bot's route. While the other bot stands on the start and the server has collision or hooking on, the bot waits.",
+   "A route starts the way the server really spawns the bot (on the least crowded spawn), so it holds when other players are on the server. A bot switched on far from the start uses /kill instead of walking across the map.",
+   "More maps solve: teleporters, tune zones, freeze that has to be waited out, and freeze strips that thaw from one side only. 28 of 40 KoG Hard test maps finish (23 before).",
+   "Fixed: in the weak-PC mode the gores route was never solved and the bot stood still. A reconnect to the same map no longer resets the search, a search thread that dies is restarted, and the two bots no longer break the route file by writing it at once."
+  ]
+ },
+ {
+  "id": "2026.11.13.2",
+  "ru": [
+   "Открыта программа баг-баунти: за найденную уязвимость в боте награда до $500, на усмотрение автора. Условия и куда писать: файл SECURITY.md на GitHub (отчёты только на английском)."
+  ],
+  "en": [
+   "A bug bounty program is open: a vulnerability found in the bot is rewarded with up to $500, at the maintainer's discretion. The terms and where to write: SECURITY.md on GitHub (reports in English only)."
+  ]
+ },
+ {
+  "id": "2026.11.13",
+  "ru": [
+   "Тестовая функция «Горес»: бот сам проходит gores-карту от старта до финиша. Маршрут карты решается заранее в фоновом потоке (от 10 секунд до нескольких минут) и хранится на диске. Включается в настройках («Горес (тест)») или командой !gores on, потом !style gores. На локальном сервере пройдены 6 карт KoG Hard из 6: Gradzes за 0:54, ChillerDragores24 за 1:40, USA за 1:32. Пока один бот, без телепортов и без оружия. По умолчанию выключена.",
+   "В горесе ввод уходит на сервер заранее (от 0,2 до 0,8 секунды, по качеству связи) и трижды: пинг 150 мс, подвисания связи до полсекунды и потеря 1% пакетов почти не дают смертей.",
+   "Новая настройка «Сообщать игрокам, где скачать бота»: раз в 3 минуты бот пишет одному игроку в личку, что он бот и где его скачать. Каждому игроку один раз, ботам не пишет, ответ stop отключает сообщения этому игроку. ВКЛЮЧЕНА по умолчанию: выключается в настройках или командой !announce off. После обновления бот предупредит об этом и первые 3 минуты никому не пишет. На части серверов реклама запрещена правилами, там её лучше выключить.",
+   "Бот больше не вылетает, если карта скачалась с ошибкой на плохой связи: он переподключается."
+  ],
+  "en": [
+   "Test feature \"Gores\": the bot runs a gores map from the start to the finish by itself. The map's route is solved ahead on a background thread (from 10 seconds to a few minutes) and kept on disk. Switch it on in the settings (\"Gores (test)\") or with !gores on, then !style gores. On a local server it finished 6 of 6 KoG Hard maps: Gradzes in 0:54, ChillerDragores24 in 1:40, USA in 1:32. One bot only for now, no teleporters, no weapons. Off by default.",
+   "In gores the input goes to the server ahead of time (0.2 to 0.8 seconds, by the link) and three times: a 150 ms ping, stalls of the link up to half a second and 1% packet loss cost almost no deaths.",
+   "New setting \"Tell players where to download the bot\": every 3 minutes the bot whispers one player that it is a bot and where to download it. Each player once, never a bot, and a reply of stop ends it for that player. It is ON by default: switch it off in the settings or with !announce off. After the update the bot tells you about it and whispers nobody for the first 3 minutes. Some servers forbid advertising in their rules: switch it off there.",
+   "The bot no longer exits when a map download is damaged on a bad link: it reconnects."
+  ]
+ },
+ {
+  "id": "2026.11.06.4",
+  "ru": [
+   "Тестовая функция для двух ботов: !duocoop — боты делят стороны ВБ, каждый держит свою. На стенде блоков стало больше в полтора раза (83 → 122), но каждый бот один на стороне фризится чаще. По умолчанию выключена."
+  ],
+  "en": [
+   "Test feature for two bots: !duocoop splits the bots onto both WB sides, one each. On the bench blocks went up by half (83 -> 122), but each bot alone on its side freezes more. Off by default."
+  ]
+ },
+ {
+  "id": "2026.11.06.3",
+  "ru": [
+   "Заготовка для gores: поиск движения по участкам карты, который смотрит на участок вперёд, проходит 94% участков на пяти настоящих картах вместо 83% (в игре пока не используется)."
+  ],
+  "en": [
+   "Groundwork for gores: a section-by-section movement search that looks one section ahead passes 94% of the sections on five real maps instead of 83% (not used in play yet)."
+  ]
+ },
+ {
+  "id": "2026.11.06.2",
+  "ru": [
+   "Заготовка режима гонки (race): старт и финиш, путь по отрезкам, расчёт маленькими кусками, чтобы бот не подвисал. Пока только для проверки (DDNET_AI_RACE=1), в окне его нет."
+  ],
+  "en": [
+   "Groundwork for race mode: start and finish lines, the way in legs, planning in small slices so the bot never stalls. Testing only for now (DDNET_AI_RACE=1); not in the window."
+  ]
+ },
+ {
+  "id": "2026.11.06",
+  "ru": [
+   "Заготовка режима FNG: шипы, заморозка лазером и план «заморозить и скинуть в шипы» в симуляции (на серверах FNG бот пока не играет).",
+   "Внутри: проверки ускоренной физики, инструмент разбора, как игроки ловят бота."
+  ],
+  "en": [
+   "Groundwork for FNG: spikes, laser freeze and a \"freeze and sacrifice\" plan in the simulation (the bot does not play on FNG servers yet).",
+   "Inside: checks for the faster physics, a tool that studies how players catch the bot."
+  ]
+ },
+ {
+  "id": "2026.11.05.6",
+  "ru": [
+   "Бот думает быстрее: симуляция ускорена в 1,4–1,7 раза, за то же время план перебирает больше вариантов (решения те же, только успевает больше).",
+   "Пробная настройка «Оружие соперника» (!try oppweap): план учитывает его дробовик и гранаты, их перезарядку и летящие лучи. По умолчанию выключена: на стенде разницы не было."
+  ],
+  "en": [
+   "The bot thinks faster: the simulation is 1.4-1.7x quicker, so a plan tries more options in the same time (same decisions, just more of them).",
+   "Trial setting \"His weapons\" (!try oppweap): the plan takes his shotgun and grenades, their reload and beams in flight into account. Off by default: no difference on the test bench."
+  ]
+ },
+ {
+  "id": "2026.11.05.5",
+  "ru": [
+   "Тестовая функция «Пинг по ответам сервера» (!inputclock, в окне — «Тестовые функции»): задержка считается по ответу сервера на каждый ввод, без ударов и крюков. По умолчанию выключена."
+  ],
+  "en": [
+   "Test feature \"Ping from the server's answers\" (!inputclock, in the window's \"Test features\"): the delay is read from the server's answer to every input, no swings or ropes needed. Off by default."
+  ]
+ },
+ {
+  "id": "2026.11.05.4",
+  "ru": [
+   "Физика как на сервере: зоны тюнинга карт (гравитация, крюк и т.д. на Kube, LS, 2s, TF), пистолет летит прямо (1400, как форсит DDNet), выстрел по нажатию в свой тик, граната взрывается в ближайшей к ти точке.",
+   "Бот больше не падает с уступа во фриз, бродя после респавна, и не залетает в телепорт в AFK-комнату.",
+   "Сеть: socks5h (имена серверов разрешает прокси), кнопка «Проверить прокси», список серверов из кэша, если мастер-сервер лежит, переподключение с разбросом.",
+   "Серверы на IPv6: адрес в скобках, [2001:db8::1]:8303.",
+   "Окно: автозапуск на Linux, «Что нового» после обновления, сохранение и загрузка настроек (без паролей), предупреждение об одинаковом нике второго бота.",
+   "Телефон: страницу можно поставить на главный экран, нижняя панель кнопок, ограничение команд с телефона; параметры оверлея для стрима; график блоков по 10 минут.",
+   "Команды: кнопка «?» со списком команд, Tab дополняет ники и слова; события в логе на языке бота.",
+   "ИИ-чат: локальная модель (Ollama, LM Studio); автоответ на языке собеседника; видно, сколько ждать до следующего автоответа.",
+   "Приватность: файлы настроек только для владельца (Linux), в отчёте об ошибке IP скрываются, список вошедших телефонов и «Выйти со всех».",
+   "Исправлено: ник с «;» в автоответе-команде больше не выполняет вторую команду; «не убейся, не лезь» не понимается как «убейся»; бот пишет, почему на карте нет ВБ.",
+   "Надёжность: отчёт о падении, ограничение размера записей, ротация логов, запуск быстрее.",
+   "Тестовые функции (выключены): «Пинг по своему хуку», лучшая настройка для карты (!mapbest), повтор ВБ на другой стороне, режимы для слабого ПК."
+  ],
+  "en": [
+   "Server-exact physics: map tune zones (gravity, hook and more on Kube, LS, 2s, TF), the gun flies straight (1400, as DDNet forces it), a pressed shot on its own tick, a grenade bursts at the point nearest the tee.",
+   "The bot no longer walks off a ledge into freeze while wandering after a respawn, and no longer flies into the AFK-room teleporter.",
+   "Network: socks5h (the proxy resolves server names), a \"Test proxy\" button, the server list from a cache when the master server is down, reconnects spread out.",
+   "IPv6 servers: the address in brackets, [2001:db8::1]:8303.",
+   "Window: autostart on Linux, \"What's new\" after an update, settings export and import (without passwords), a warning when the second bot has the same nick.",
+   "Phone: the page can go on the home screen, a bottom button bar, a limit on commands from a phone; stream overlay options; a chart of blocks per 10 minutes.",
+   "Commands: a \"?\" button with the command list, Tab completes nicks and words; log events in the bot's language.",
+   "AI chat: a local model (Ollama, LM Studio); auto-replies in the sender's language; the time to the next auto-reply is shown.",
+   "Privacy: settings files for the owner only (Linux), IPs hidden in the bug report, a list of signed-in phones and \"Sign out all\".",
+   "Fixed: a nick with \";\" in a command auto-reply no longer runs a second command; \"не убейся, не лезь\" is no longer read as \"kill yourself\"; the bot says why a map has no WB.",
+   "Reliability: a crash report, a size cap on recordings, log rotation, a faster start.",
+   "Test features (off): \"Ping from your own hook\", the best setting per map (!mapbest), WB retry on the other side, weak-PC modes."
+  ]
+ },
+ {
+  "id": "2026.11.05.3",
+  "ru": [
+   "Окно: «Запускать сразу», включённое посреди игры, больше не запускает бота само; первая настройка сохраняет все переключатели; из мини-режима, включённого из трея, есть выход.",
+   "Страница бота: без графики DDNet она больше не засыпает бота запросами; поля настроек не стираются, пока ты печатаешь; «не сохранилось» вместо ложного «сохранено»; звук помнится между запусками.",
+   "Защита страницы: чужие сайты не могут заставить бота качать файлы и не могут встроить страницу ради нажатий; большие запросы отклоняются.",
+   "ВБ: замороженный, которого вытягивает крюком его друг, остаётся целью; в зале проверка опоздавшего ввода включается, когда пинг скачет.",
+   "Телепорт с несколькими выходами учитывается в проверке «добит»."
+  ],
+  "en": [
+   "Window: \"start right away\" turned on mid-game no longer starts the bot by itself; the first-run setup keeps every switch; mini mode turned on from the tray has a way out.",
+   "Bot page: without DDNet graphics it no longer floods the bot with requests; settings fields are not wiped while you type; \"not saved\" instead of a false \"saved\"; the sound is remembered between launches.",
+   "Page protection: other websites cannot make the bot download files or frame the page for clicks; oversized requests are refused.",
+   "WB: a frozen player a friend is pulling out by rope stays a target; in the hall the late-input check turns on when the ping jitters.",
+   "A teleporter with several exits is taken into account in the \"sealed\" check."
+  ]
+ },
+ {
+  "id": "2026.11.05.2",
+  "ru": [
+   "ВБ на Copy Love Box Mega: бот держит зал и доходит до каждого спота с обоих спавнов. На Love Box Craft и Shiro дорога к первому споту больше не срывается.",
+   "Окно под Linux: ddnet-ai-linux.tar.gz в релизе, запуск ./DDNet AI.sh, Node ставить не надо.",
+   "Управление с телефона: включи «Доступ из локальной сети» в настройках, открой ссылку на телефоне (есть QR-код) и введи код.",
+   "Бот меньше замерзает сам, когда пинг оценён на тик ниже настоящего: план проверяется и с опоздавшим вводом.",
+   "Окно после самообновления больше не останавливается на стартовом экране: бот играет дальше.",
+   "Исправлено: «go kill Muha» больше не убивает самого бота; бот не ловит мут сервера за спам автоответами; дуэль на пустом сервере заканчивается по строке конца раунда.",
+   "Защита от сломанных и враждебных серверов: странные снимки, огромные карты и настройки больше не подвешивают и не роняют бота; адрес сервера по имени без интернета не роняет бота, он переподключается.",
+   "Физика как в DDNet: ускорители по типу, фриз и смерть в front-слое, глубокий фриз в навигации, бесконечный хук. Перезарядка молота после попадания 320 мс, как на сервере.",
+   "Автообновление: копирует всё или ничего, не ставит версию, которая требует новых зависимостей, и не трогает папку с git.",
+   "Пробная настройка !try ropewary: бот держится вне досягаемости чужого хука, подходя к игроку снизу. Выключена по умолчанию."
+  ],
+  "en": [
+   "The WB on Copy Love Box Mega: the bot holds the hall and reaches every spot from both spawns. On Love Box Craft and Shiro the walk to the first spot no longer breaks off.",
+   "The window on Linux: ddnet-ai-linux.tar.gz in the release, run ./DDNet AI.sh, no Node to install.",
+   "Control from a phone: turn on \"Access from the local network\" in Settings, open the link on the phone (there is a QR code) and enter the code.",
+   "The bot freezes itself less when its ping is read a tick short: the plan is also checked with the input landing late.",
+   "After a self-update the window no longer stops on the start screen: the bot plays on.",
+   "Fixed: \"go kill Muha\" no longer kills the bot itself; automatic replies no longer get the bot muted for spam; a duel on an empty server ends on the round's end line.",
+   "Broken or hostile servers: odd snapshots, huge maps and settings no longer hang or crash the bot; a server given by name with no internet no longer crashes it, it reconnects.",
+   "Physics as in DDNet: speedups by type, freeze and death in the front layer, deep freeze in navigation, endless hook. The hammer reloads 320 ms after a hit, as on the server.",
+   "Auto-update: copies all or nothing, does not install a version that needs new dependencies, and leaves a git folder alone.",
+   "A trial setting, !try ropewary: the bot keeps out of another player's rope reach when it comes at him from below. Off by default."
+  ]
+ },
+ {
+  "id": "2026.11.05",
+  "ru": [
+   "Прокси для каждого бота: SOCKS5 с UDP, задаётся в Настройках, раздел «Сервер». У второго бота может быть свой, тогда два бота заходят с разных адресов.",
+   "Раздел «Поддержать» в Настройках: кошельки автора. Окно с ними показывается при запуске окна приложения; бот и обратный отсчёт от него не зависят.",
+   "ВБ на Copy Love Box Kube: бот узнаёт зал, у которого переделан центр, если вход в него тот же, что на обычной Copy Love Box. Copy Love Box Mega пока без ВБ: там переделан и вход."
+  ],
+  "en": [
+   "A proxy for each bot: SOCKS5 with UDP, set in Settings, the Server section. The second bot can have its own, so the two bots join from different addresses.",
+   "A \"Support me\" section in Settings with the author's crypto wallets. A window with them shows at each launch of the app; the bot and the start countdown do not depend on it.",
+   "The WB on Copy Love Box Kube: the bot knows a hall whose centre was rebuilt when the way into it is the usual Copy Love Box one. Copy Love Box Mega has no WB yet: its way in was rebuilt too."
+  ]
+ },
+ {
+  "id": "2026.10.09d",
+  "ru": [
+   "Большое обновление: всё ниже пришло с прошлого релиза.",
+   "Новое окно: главный экран с твоим ти на сцене, ник, клан и скин правятся прямо на табличке, светлая и тёмная темы, настройки по разделам, пинг до серверов. Кнопка Выход сначала останавливает бота, второе нажатие спрашивает, закрыть ли программу.",
+   "Вкладка «Игра»: оба бота рядом, у второго свои режим, сторона ВБ, цель, ник, клан и скин; громкость карты; Записи отдельной вкладкой.",
+   "Два бота в паре: !target ставит цель обоим, второй не хукает того, кого добивает первый, боты не толкают друг друга во фриз.",
+   "Предвводы: бот видит нажатия соперника на тик-два раньше (DDNet и F-DDrace). На арене доля выигранных раундов 54% -> 69%.",
+   "Поиск пути на любой карте с ВБ: бот сам строит библиотеку проходов и идёт по ней там, где она проверена не хуже сценария, в том числе на копиях карт.",
+   "Меньше самофризов вне зала ВБ, точнее добивание в дуэли, крюки считаются как на сервере, бот думает примерно на 30% быстрее.",
+   "Курсор, руки и эмоции как у людей; бот играет и на серверах, которым нужна версия клиента 20.1.",
+   "Тестовые функции в настройках: режим пасфайндера (где проверен, где быстрее, везде, выкл), мозг, отметка тиков, новые переключатели «Не лезть на недосягаемых», «Держать заданную сторону ВБ», «Ответ на хук в зале ВБ» (выключены по умолчанию) (Бот); режим дуэли и пробные настройки планировщика (В игре)."
+  ],
+  "en": [
+   "A big update: everything below came since the last release.",
+   "A new window: a home screen with your tee on a stage, the nick, clan and skin edited right on the nameplate, light and dark themes, settings by section, the ping to servers. Quit stops the bot first; a second press asks whether to close the program.",
+   "The Game tab: both bots side by side, the second with its own mode, WB side, target, nick, clan and skin; the map volume; Clips as a tab of their own.",
+   "Two bots as a pair: !target sets the target for both, the second does not hook a player the first is finishing, the bots do not push each other into freeze.",
+   "Pre-inputs: the bot sees the opponent's keys a tick or two early (DDNet and F-DDrace). In the arena the share of rounds won went from 54% to 69%.",
+   "Path search on any map with a WB: the bot builds its own library of ways and walks by it where it was checked to be no worse than the script, copies of maps included.",
+   "Fewer self-freezes outside the WB hall, a surer finish in a duel, hooks counted as the server does, the bot thinks about 30% faster.",
+   "A cursor, hands and emotes like a person's; the bot also plays on servers that require client version 20.1.",
+   "Test features in the settings: the path search mode (where checked, where faster, everywhere, off), the brain, tick stamping, the new switches \"Leave the unreachable alone\", \"Keep the WB side you set\", \"Answer a hook in the WB hall\" (off by default) (Bot); the duel mode and the planner's trial settings (In game)."
+  ]
+ },
+ {
+  "id": "2026.10.09c",
+  "ru": [
+   "Новые тестовые функции в Настройках (Бот), каждая выключена по умолчанию и включается переключателем.",
+   "«Не лезть на недосягаемых»: держа ВБ, бот не берёт целью игрока, до которого не дойти без фриза. На стенде у такого игрока бот запечатал почти на три игрока больше за заход и реже замерзал сам.",
+   "«Держать заданную сторону ВБ»: сторону, заданную тобой, бот не бросает после смертей по пути. На стенде доходит чаще (97% вместо 92%), но по пути замерзает чаще.",
+   "«Ответ на хук в зале ВБ»: пока на боте чужой хук, он в зале проверяет ход на молот и отпущенный хук, как в дуэли. На стенде ни пользы, ни вреда не видно.",
+   "Пасфайндер «Везде»: поиск пути на каждом проходе, даже где библиотеки нет. Там он медленнее сценария."
+  ],
+  "en": [
+   "New test features in Settings (Bot), each off by default and turned on with its switch.",
+   "\"Leave the unreachable alone\": holding the WB, the bot does not target a player it cannot reach without the freeze. On the bench, with such a player around, the bot sealed almost three more players per run and froze less itself.",
+   "\"Keep the WB side you set\": the bot does not give up the side you set after deaths on the way. On the bench it arrives more often (97% instead of 92%), but freezes more on the way.",
+   "\"Answer a hook in the WB hall\": while another player's hook is on the bot, in the hall it checks its move against a hammer and a released hook, as in a duel. On the bench neither a gain nor a cost showed.",
+   "Path search \"Everywhere\": the path search on every crossing, even where there is no library. It is slower than the script there."
+  ]
+ },
+ {
+  "id": "2026.10.09b",
+  "ru": [
+   "Копия Copy Love Box или JoniTee, отличающаяся только вдали от пути, теперь идёт по библиотеке проходов, а не по сценарию (стенд на копии Copy Love Box: вход в зал на пинге 3 в среднем на 0.4 с раньше, на пинге 2 на 0.14 с позже)."
+  ],
+  "en": [
+   "A copy of Copy Love Box or JoniTee that differs only far from the path now walks by the path library instead of the script (bench on a Copy Love Box copy: the hall entered 0.4 s sooner on average at ping 3, 0.14 s later at ping 2)."
+  ]
+ },
+ {
+  "id": "2026.10.09a",
+  "ru": [
+   "!target ник теперь ставит цель обоим ботам (!target1 ник только первому, !d target ник только второму). Если цель далеко или за экраном, бот идёт к ней (или туда, где её видели последний раз) и там дерётся. В дуэли бот играет с соперником, даже если цель задана.",
+   "Два бота работают в паре: если верёвка одного уже на игроке во фризе, второй свою не бросает (вторая верёвка вытаскивает игрока из фриза) и страхует; каждый бот учитывает другого в своём расчёте и старается не толкнуть его во фриз; один из ботов на полсекунды пропускает другого вперёд к новому игроку на ВБ.",
+   "На стенде против прошлой версии (два бота на одном ВБ): в свалке до шести игроков запечатано 53 игрока вместо 26. Обе верёвки на одном замёрзшем игроке: 2 с вместо 34 при удержании, 8 с вместо 58, когда трое сразу. Цена: когда боты рядом, решение считается на 17-31% дольше; в режиме для слабого ПК другого бота в расчёте нет."
+  ],
+  "en": [
+   "!target nick now sets the target for both bots (!target1 nick for the first only, !d target nick for the second only). A target far away or off the screen is walked to (or to where it was last seen) and fought there. In a duel the bot plays its opponent even with a target set.",
+   "The two bots work as a pair: when one bot's rope is already on a player in freeze, the other does not throw its own (a second rope pulls him out of the freeze) and covers instead; each bot has the other in its search and tries not to push it into a freeze; one of the bots lets the other go first for half a second at a new player on the WB.",
+   "On the bench against the last version (two bots on one WB): in a mass fight of up to six players 53 players sealed instead of 26. Both ropes on one frozen player: 2 s instead of 34 in holding, 8 s instead of 58 with three at once. The price: with the bots near each other a decision takes 17-31% longer; in the mode for a weak PC the other bot is not in the search."
+  ]
+ },
+ {
+  "id": "2026.10.08d",
+  "ru": [
+   "Вне зала ВБ, который бот держит, в бою под потолочным фризом бот теперь, как в дуэли, проверяет рискованные ходы на ответ соперника: молоток снизу, отпущенная им верёвка, его новая верёвка сверху. Повторы моментов из клипов вне зала и вне дуэли (те же зёрна, 444 игры, пинг 2): сам замерзает 76 -> 65 раз (p 0.01), соперник замерзает столько же (291 -> 290), время решения почти то же (медиана 6.6 -> 6.7 мс).",
+   "В самом зале ВБ это выключено: на стенде (wbBench, 24 сеанса) бот там с этим замерзал чаще, 88 -> 100. Поэтому четыре замерзания из клипов 8 октября (все в зале) это не меняет. Дуэли играются как раньше."
+  ],
+  "en": [
+   "Outside the WB hall the bot holds, in a fight under a freeze ceiling the bot now checks its risky moves against the rival's reply, as in a duel: his hammer from below, his rope let go, his new rope from above. Moments from the clips outside the hall and outside duels, replayed (the same seeds, 444 games, ping 2): it freezes itself 76 -> 65 times (p 0.01), the rival freezes as often (291 -> 290), a decision takes about as long (median 6.6 -> 6.7 ms).",
+   "In the WB hall itself this is off: on the bench (wbBench, 24 episodes) the bot froze more there with it, 88 -> 100. So the four freezes in the clips of 8 October (all in the hall) are not changed by this. Duels play as before."
+  ]
+ },
+ {
+  "id": "2026.10.08c",
+  "ru": [
+   "Новое окно: на главном экране твой ти на сцене, над ним табличка с ником и кланом, как в игре, внизу большая кнопка ИГРАТЬ. Есть светлая и тёмная темы (Настройки, Окно, Тема).",
+   "Ник, клан и скин: меняются прямо на табличке (нажми, Enter сохраняет, Esc отменяет) и на лету в игре. Сервер принимает смену раз в 5 секунд, окно скажет «применится через N с».",
+   "Второй бот: у него свои ник, клан и скин. Панель раскрывается под его переключателем на главной и в настройках; пустые клан и скин как у первого, пустой ник: ник первого и 2.",
+   "Вкладка «Игра»: оба бота рядом, у второго свои настройки; громкость карты; Записи отдельной вкладкой. Пока бот играет, она первая, сверху Пауза, Стоп, Мини и Выход.",
+   "Настройки по разделам: Профиль, Сервер, Запуск, Бот, В игре, Окно, О программе. Ничего из прежних настроек не потеряно.",
+   "Запуск: бот сам больше не стартует при открытии окна, сначала главный экран и кнопка ИГРАТЬ. «Запускать сразу» включается в настройках.",
+   "Пинг: колонка на главной и во вкладке «Сервера», меряется с твоего ПК, только для строк на экране.",
+   "В «Игре» вернулись кнопки: под экраном «ещё» (наблюдать, эмоция, пауза картинки, масштаб), у бота «статистика»."
+  ],
+  "en": [
+   "A new window: on the home screen your tee stands on a stage with a nameplate above it, like in the game, and a big PLAY button below. There are light and dark themes (Settings, Window, Theme).",
+   "Nick, clan and skin: change them right on the nameplate (click, Enter saves, Esc cancels), and on the fly in the game. The server takes a change once every 5 seconds, and the window says \"takes effect in N s\".",
+   "Second bot: it has its own nick, clan and skin. The panel folds open under its switch on the home screen and in the settings; an empty clan or skin is the first one's, an empty nick is the first one's nick and a 2.",
+   "The Game tab: both bots side by side, the second one with its own settings; the map volume; Clips as a tab of their own. While the bot plays it comes first, with Pause, Stop, Mini and Quit on top.",
+   "Settings by section: Profile, Server, Launch, Bot, In game, Window, About. None of the old settings is lost.",
+   "Launch: the bot no longer starts by itself when the window opens, the home screen and the PLAY button come first. \"Start at once\" is turned on in the settings.",
+   "Ping: a column on the home screen and on the Servers tab, measured from your PC, only for the rows on screen.",
+   "The buttons are back in the Game tab: \"more\" under the screen (spectate, emote, pause the picture, zoom), and \"stats\" for the bot."
+  ]
+ },
+ {
+  "id": "2026.10.08b",
+  "ru": [
+   "Предвводы: серверы DDNet и F-DDrace присылают нажатия соперника на тик-два раньше, и бот теперь учитывает их, когда решает. На арене против другого бота доля выигранных раундов выросла с 54% до 69%. Если сервер ничего заранее не шлёт, бот играет как раньше. Выключается командой !preinput off.",
+   "Поиск пути на любой карте с ВБ: на Copy Love Box Swarfey, IN, TF и 2s (и на копиях зала) бот сам строит библиотеку проходов в фоне. В окне и в строке состояния видно «строю маршруты: 40%», потом «проверяю маршруты» и «маршруты готовы: N из M». На сервере с двумя ядрами каждая карта строится за 2-4 минуты.",
+   "Когда библиотека готова, каждый проход проверяется в симуляторе против качели (те же зерна, пинг 2 и 3, 30% дрожи): поиск идёт по проходу, только если он приходит так же часто, замерзает и умирает не чаще и в среднем и по медиане не медленнее; остальные проходы остаются качелью. Из прохода от спавна до ВБ (24 прохода на пинге 2 и на пинге 3 на каждой карте): приходит 24 из 24 и там и там, замерзаний на каждой карте столько же или меньше, в среднем быстрее на 6-13 тиков на Swarfey, IN и TF, где поиск идёт по 5 из 12, 5 из 16 и 7 из 12 проходов, и вровень на 2s (1 проход из 6). Библиотека и проверки лежат в runs/routes, при следующем запуске на карте они готовы сразу. `!pathfind off` возвращает качели везде."
+  ],
+  "en": [
+   "Pre-inputs: DDNet and F-DDrace servers send the opponent's key presses a tick or two early, and the bot now uses them when it decides. In an arena against another bot the share of rounds won went from 54% to 69%. When the server sends nothing early the bot plays as before. Off with !preinput off.",
+   "The path search on any map with a WB: on Copy Love Box Swarfey, IN, TF and 2s (and on copies of the hall) the bot builds the path library itself, in the background. The window and the status line show \"building paths: 40%\", then \"checking paths\" and \"paths ready: N of M\". On a 2-core server each map builds in 2-4 minutes.",
+   "When the library is ready, each walk is checked in simulation against the swing (the same seeds, pings 2 and 3, 30% jitter): the search takes a walk only if it arrives as often, freezes and is killed no more, and is not slower on average or at the median; the other walks stay the swing. Walking from the spawn to the WB (24 walks at ping 2 and at ping 3 on each map): 24 of 24 arrive in both, freezes are the same or fewer on every map, and the walk is 6-13 ticks shorter on average on Swarfey, IN and TF, where the search takes 5 of 12, 5 of 16 and 7 of 12 walks, and level on 2s (1 walk of 6). The library and the checks are kept in runs/routes and are ready at the next start on the map. `!pathfind off` returns the swing everywhere."
+  ]
+ },
+ {
+  "id": "2026.10.08a",
+  "ru": [
+   "Путь на ВБ на Copy Love Box и Copy Love Box JoniTee: бот ищет проход через трубу сам, по физике, и берёт готовые куски пути из библиотеки записанных проходов (качели на разных пингах и свои находки), а не только играет заготовленный сценарий. Приходит так же часто, как по сценарию, и почти так же быстро (в среднем в пределах нескольких процентов по времени), реже умирает и не чаще замерзает. На остальных картах путь прежний, по сценарию. `!pathfind off` возвращает сценарий везде."
+  ],
+  "en": [
+   "The way to the WB on Copy Love Box and Copy Love Box JoniTee: the bot finds its own way through the tube from the physics, taking ready pieces of the way from a library of recorded walks (the swing at different pings and what it found itself) instead of only playing the scripted swing. It arrives as often as the swing and about as fast (within a few percent in ticks on average), is killed less often and does not freeze more. On the other maps the way is the swing as before. `!pathfind off` returns to the swing everywhere."
+  ]
+ },
+ {
+  "id": "2026.10.06a",
+  "ru": [
+   "Крюки как на сервере: бот теперь знает, чей крюк сильнее, когда двое тянут друг друга (порядок игроков на сервере). Раньше он всегда считал сильным свой, и после каждой своей смерти ошибался.",
+   "Если на сервере включён sv_no_weak_hook, бот это видит и считает крюки так же, как сервер.",
+   "Если сервер не даёт убиться (защита от kill), бот пишет /kill в чат, как просит сервер, и не застревает замороженным.",
+   "После бана или кика бот больше не переподключается сам; после кика за неактивность переподключается. Когда сервер ставит бота на паузу, он стоит и не считает это провалом.",
+   "ВБ находится на Copy Love Box VS (зал с половинами, сдвинутыми на тайл) и на Copy The Box TF (там тот же зал Copy Love Box посередине карты).",
+   "ВБ находится и на Copy Love Box 2s: там он с одной стороны (правой), бот идёт туда на верёвке с любого уступа.",
+   "Бот думает примерно на 30% быстрее при тех же решениях: на слабом ПК успевает перебрать больше ходов.",
+   "Путь до ВБ быстрее: бот падает в зал ближе к своему месту, выбирает бросок через трубу по тому, как скоро он будет на той стороне, и трогается в тот же тик, когда кончается фриз. От спавна на 0,4 с быстрее, а когда у трубы мешают, почти на 2 с.",
+   "Бот играет и на серверах, которым нужна версия клиента 20.1 (например, TeeUnion с Copy Love Box 2s).",
+   "В окне бота правый клик по игре: по игроку открывает его действия (цель, к нему, тима, вар...), по пустому месту бот идёт туда. Пробел ставит картинку на паузу, бот при этом играет дальше.",
+   "Сообщения сервера (broadcast) видны над игрой в окне бота, как в клиенте DDNet.",
+   "Добивание один на один: зафризив соперника, бот держится за найденный бросок во фриз и не выдёргивает того, кто уже лежит во фризе. На записях настоящих дуэлей раунд засчитывается в 89% случаев вместо 66%.",
+   "В дуэли под фризом на потолке бот без прыжка в запасе проверяет свой ход против удара молотком и отпущенного крюка соперника и не подставляется под бросок в потолок.",
+   "Курсор бота двигается как рука: перед броском один мах на угол броска, в остальное время курсор смотрит на соперника, на последний бросок или вперёд и почти не шевелится; крюк по-прежнему уходит ровно туда, куда бот хотел. Вне дуэли (и вне зала ВБ, который бот держит) мах быстрый, за одно-два решения до нажатия, а бот держит заявленный угол броска, между бросками целится туда, где будет следующий бросок, и после броска не дёргает прицел: на повторах записанных боёв курсор стоит на месте в 35% шагов по 40 мс вместо 23% (у сильных людей 38%), заявленный и настоящий угол броска расходятся на 7° вместо 20° (медиана). Добивание замороженного соперника от этого не изменилось: в 656 повторах моментов из записанных дуэлей раунд засчитан 587 раз и с этим, и без этого. В замерах удержания ВБ и пути к нему 39 эпизодов из 40 сыграны так же, а в последнем бот замёрз реже. В дуэли бот играет и двигает курсором ровно как раньше: там сила игры важнее. Старый курсор и эмоции: !humanlike off.",
+   "Эмоции бота как у людей и чаще: в записях толпы владельца (145 игроков, 29 часов игры) у игрока медиана 3 эмоции в минуту, а бот после прошлого раунда слал около 1,2 (по расчёту на его числах событий). Теперь тоже около 3: на фриз бот отвечает в 20% случаев, на разморозку в 12%, на убийство в 15%, на свою смерть в 12%, на заморозку соперника в 12%, остальные шлёт просто так, и чаще, когда рядом люди (в 3 раза реже за 400-900 пикселей от всех, в 8 раз реже, когда никого нет), в том числе во фризе. Ответы владельцу эмоцией приходят сразу, как раньше, а если сервер ещё не примет новую эмоцию (он берёт одну в 3 секунды), то как только примет, а не теряются. Старое поведение: !humanlike off (кроме ответов владельцу: они и тогда ждут, пока сервер примет эмоцию).",
+   "Руки как у людей, но только там, где это ничего не стоит: в тех же записях игрок толпы меняет оружие 11 раз в минуту (медиана 8) и 13 раз в минуту бьёт или стреляет впустую, а бот держал молоток и бил впустую около 2 раз в минуту. Теперь, когда никто не дотянется молотком или крюком за ближайшие 0,3 с (дальше 450 пикселей плюс запас на разгон и задержку, не у спавна или выхода телепорта, где игрок может появиться сразу, и не у входа в телепорт, который сам перенесёт бота к кому-нибудь), в плане нет ни удара, ни броска, крюка и фриза нет и секунду было спокойно, бот шесть раз за минуту такого покоя на долю секунды берёт пистолет, иногда стреляет в пустоту и три раза за минуту машет молотком в пустоту. Подошёл кто-то, бросился крюк, фриз, дуэль -- молоток возвращается в тот же момент; в дуэли руки не делают ничего. Выключить: !humanlike off.",
+   "Игроки по пути (к ВБ или по !goto): мимо прохожих бот идёт дальше; того, кто тянет его крюком во фриз или фризит, сначала фризит сам и потом продолжает путь; того, кто вытащил его из фриза, несколько минут не трогает. В дуэли эти правила выключены.",
+   "В дуэли бот больше не убивает себя сам: смерть в /1vs1 даёт очко сопернику.",
+   "Кнопка «убиться», !kill и !reset владельца работают как клавиша K в DDNet: без задержки бота и без /kill в чат, и в дуэли тоже.",
+   "Точная отметка тиков у нажатий (!timing on): каждое нажатие бота помечено тиком сервера, для которого оно задумано. По умолчанию выключена.",
+   "Счёт дуэли берётся с сервера: бот читает системную строку конца боя 1vs1 («… won a 1vs1 round against …! Final scores: n - m» или «… left …»), заканчивает дуэль по ней и записывает в дуэли раунды. Заморозки по касанию остаются отдельными числами. Раньше окно показывало 11:0 для боя, который на деле был 9:2.",
+   "В дуэли бот учитывает ещё один ход соперника: новый крюк, брошенный в бота, когда тот гонится за соперником вверх под потолок с фризом (даже если в запасе есть прыжок). На записях дуэлей бот замерзал немного реже: 83 вместо 94 из 420 игр на потолочных записях, 35 вместо 43 из 270 на записях дуэлей (пока в пределах случайности)."
+  ],
+  "en": [
+   "Hooks as on the server: the bot now knows whose hook is stronger when two tees pull each other (the server's player order). It used to always take its own as the strong one, and was wrong after each of its deaths.",
+   "If the server has sv_no_weak_hook on, the bot sees it and counts hooks the way the server does.",
+   "If the server refuses a kill (kill protection), the bot types /kill in chat as the server asks, instead of staying frozen.",
+   "After a ban or a kick the bot no longer reconnects by itself; after a kick for inactivity it does. When the server pauses the bot, it waits and does not count that as a failure.",
+   "The WB is found on Copy Love Box VS (a hall with halves shifted by a tile) and on Copy The Box TF (the same Copy Love Box hall in the middle of the map).",
+   "The WB is found on Copy Love Box 2s too: there it has one side (the right), and the bot gets there on the rope from either ledge.",
+   "The bot thinks about 30% faster with the same decisions: on a weak PC it gets through more moves.",
+   "A faster way to the WB: the bot drops into the hall nearer its spot, picks the swing through the tube by how soon it is through, and moves off on the tick its freeze ends. 0.4 s faster from a spawn, nearly 2 s when players get in the way at the tube.",
+   "The bot also plays on servers that require client version 20.1 (TeeUnion with Copy Love Box 2s, for one).",
+   "Right-click on the game in the bot window: on a player it opens his actions (target, go to, team, war...), on empty ground the bot walks there. Space pauses the picture while the bot keeps playing.",
+   "The server's broadcasts show over the game in the bot window, as in the DDNet client.",
+   "Finishing one on one: once the opponent is frozen, the bot keeps the throw into the freeze it found and leaves alone whoever already lies in the freeze. On recordings of real duels the round is won 89% of the time instead of 66%.",
+   "In a duel, under a freeze ceiling with no air jump left, the bot checks its move against the opponent's hammer and his rope let go, and does not leave itself open to a throw into the ceiling.",
+   "The bot's cursor moves like a hand: before a throw one swing onto the throw's angle, the rest of the time the cursor rests on the opponent, on the last throw or ahead and hardly moves; the hook still goes exactly where the bot wanted. Outside a duel (and outside the WB hall it holds) the swing is quick, a decision or two before the press, and the bot keeps the throw angle it announced, aims between throws where the next one will go and does not twitch the crosshair after a throw: on replays of recorded fights the cursor stands still on 35% of the 40 ms steps instead of 23% (strong humans 38%), and the announced and the real throw angle differ by a median 7 degrees instead of 20. Finishing a frozen opponent did not change: in 656 replays of moments from recorded duels the round was scored 587 times with it and without it. In the WB measurements (holding it, the walk to it) 39 of 40 episodes played the same, the last with fewer freezes of the bot. In a duel the bot plays and moves its cursor exactly as before: there strength comes first. The old cursor and emotes: !humanlike off.",
+   "The bot's emotes are like people's, and more of them: in the owner's crowd recordings (145 players, 29 hours of play) a player sends a median 3 emotes a minute, and the bot after the last round sent about 1.2 (calculated on its own event rates). Now it is about 3 too: it answers a freeze 20% of the time, a thaw 12%, a kill 15%, its own death 12%, a freeze it gave 12%, and sends the rest for no reason, more often with people near (3 times less at 400-900 pixels from everyone, 8 times less alone), frozen as well. Answers to the owner with an emote still come at once, or, when the server would not take another emote yet (it takes one in 3 seconds), as soon as it will, instead of being lost. The old behaviour: !humanlike off (except that answers to the owner wait for the server to take an emote either way).",
+   "Hands like a person's, but only where it costs nothing: in the same recordings a crowd player changes weapon 11 times a minute (median 8) and swings or shoots at nothing 13 times a minute, while the bot held the hammer and swung at nothing about 2 times a minute. Now, when nobody can reach it with a hammer or a rope in the next 0.3 s (farther than 450 pixels plus room for speed and lag, not by a spawn or a teleporter exit, where a player can appear at once, and not by a teleporter entrance, which would carry the bot itself to somebody), the plan has no swing or throw, there is no rope or freeze and it has been quiet for a second, the bot picks up the pistol for a moment six times in a minute of such calm, sometimes shoots at nothing, and swings the hammer at nothing three times a minute. If somebody comes near, a rope goes out, a freeze or a duel starts, the hammer is back at that moment; in a duel the hands do nothing. Off: !humanlike off.",
+   "Players on the way (to the WB or on a !goto): the bot walks past passers-by; one who ropes it toward the freeze or freezes it gets frozen first, then the walk goes on; one who pulled it out of the freeze is left alone for a few minutes. In a duel these rules are off.",
+   "In a duel the bot no longer kills itself: in /1vs1 a death scores for the opponent.",
+   "The kill button and the owner's !kill and !reset work like the K key in DDNet: no bot delay and no /kill in the chat, in a duel too.",
+   "Precise input timing (!timing on): every input the bot sends names the server tick it is meant for. Off by default.",
+   "The duel score now comes from the server: the bot reads the system line that ends a 1vs1 fight (\"... won a 1vs1 round against ...! Final scores: n - m\" or \"... left ...\"), ends the duel on it and writes the rounds into the duel list. The freezes counted by touch stay as separate numbers. The window used to show 11:0 for a fight that was really 9:2.",
+   "In a duel the bot also counts one more move of the rival: a new rope thrown at it while it chases him up under the freeze ceiling (even with an air jump left). On recorded duels it got frozen a little less often: 83 instead of 94 of 420 games on the ceiling clips, 35 instead of 43 of 270 on the duel clips (not yet beyond chance)."
+  ]
+ },
+ {
+  "id": "2026.10.03a",
+  "ru": [
+   "ВБ: бот больше не проскакивает свою точку и не въезжает во фриз у стены, когда возвращается на неё бегом или стоит на ней. Тормозит заранее с учётом пинга."
+  ],
+  "en": [
+   "WB: the bot no longer runs past its spot into the freeze by the wall when it comes back to it at a run or stands on it. It brakes early, counting the ping."
+  ]
+ },
+ {
+  "id": "2026.10.02b",
+  "ru": [
+   "ВБ на Copy Love Box по-новому: бот стоит на левом краю верхней полки и кидает прилетающих качелями в стеновой фриз (первого под собой, второго над собой), сначала ловит того, кто мешает в коридоре за стеной, и докидывает замороженных, которые лежат на площадке. Два бота делят места: один сверху, другой снизу. На замере с 4 тишками подряд бот закидывает во фриз за 3 секунды 29-33 из 72 вместо 11, а сам замерзает 7-13 раз вместо 38.",
+   "Крюк точнее: бот бросает, только когда крюк правда долетит до игрока, целится в точку встречи и точнее учитывает пинг. Попаданий 86% вместо 71%, отмен на лету 6% вместо 13%.",
+   "Против «подтянул к потолку и отпустил»: бот видит, что верёвка врага тащит его к фризу над головой, и уходит раньше. На клипах проигранных дуэлей он замерзает на 16% реже.",
+   "Путь на ВБ: если через основной проход не получилось 2 раза подряд, бот идёт вторым путём, через дальнюю стену прохода на нижнюю полку.",
+   "Termux и Linux: ./run.sh из репозитория (git clone) снова запускается, без ошибки Permission denied."
+  ],
+  "en": [
+   "A new WB on Copy Love Box: the bot stands at the left end of the upper shelf and swings whoever arrives into the wall freeze (the first under it, the second over it), first catches the one in the way in the corridor behind the wall, and throws in frozen tees lying on the landing. Two bots share the spots: one up, one down. In a test with 4 tees in a row it puts 29-33 of 72 into freeze within 3 seconds instead of 11, and freezes itself 7-13 times instead of 38.",
+   "A more exact rope: the bot throws only when the rope will really reach the player, aims at the meeting point and counts the ping more exactly. 86% of ropes catch instead of 71%, 6% are cancelled in flight instead of 13%.",
+   "Against \"pull up to the ceiling and let go\": the bot sees an enemy rope dragging it toward a freeze overhead and gets away sooner. On clips of lost duels it freezes 16% less often.",
+   "The way to the WB: after 2 failed tries through the usual passage, the bot takes the second way, through the passage's far wall onto the lower shelf.",
+   "Termux and Linux: ./run.sh from the repository (git clone) runs again, without Permission denied."
+  ]
+ },
+ {
+  "id": "2026.10.02a",
+  "ru": [
+   "Путь на ВБ: люди на спавне больше не задерживают бота. По дороге он не дерётся ни с кем, кроме тех, кто в списке варов, и того, кто уже 3 раза заморозил его на этом пути.",
+   "У трубы: если в камере перед ней двое и больше, бот не дерётся, а проходит; драка с одним там длится не больше 6 секунд. На замере с двумя ботами-помехами у трубы бот доходил до зала 19-20 раз за 8 минут вместо 2-14.",
+   "Приказы в чате: если нейросеть ответила двумя командами сразу («!friend X; !war X»), выполняется только первая, а такая склейка больше не попадает в списки как ник."
+  ],
+  "en": [
+   "The way to the WB: people at the spawn no longer hold the bot up. On the way it fights nobody but players on the war list and one who has frozen it 3 times on this way.",
+   "At the tube: with two or more in the chamber before it, the bot crosses instead of fighting; a fight with one there lasts at most 6 seconds. In a test with two bots in the way at the tube, it reached the hall 19-20 times in 8 minutes instead of 2-14.",
+   "Chat orders: when the model answers with two commands at once (\"!friend X; !war X\"), only the first runs, and such a chain no longer ends up on a list as a nick."
+  ]
+ },
+ {
+  "id": "2026.10.01a",
+  "ru": [
+   "ВБ на копиях Copy Love Box с тем же залом (например, Copy Love Box IN и версия на Swarfey): бот находит зал по его тайлам, где бы он ни стоял на карте, и держит там ВБ. Раньше на таких копиях он играл обычный блок.",
+   "Путь на ВБ быстрее: через трубу бот качается сразу в проход, без долгой остановки на краю (на слабом ПК по-старому, но надёжно). Не начинает качаться, если враг рядом цепляет его или стреляет в него, а сначала бьёт его; если один и тот же игрок заморозил бота по дороге 3 раза, бот разбирается с ним и идёт дальше.",
+   "Вне ВБ, в драке и на дуэли, бот больше бережётся, чтобы его не подкинули во фриз (например, на потолке арены), когда прыжок уже потрачен; на дуэлях он чаще замораживает соперника.",
+   "Окно бота: простой вид для новичков (большая карта, одна строка состояния, три большие кнопки «Драться», «Держать ВБ», «Дуэль», кнопка «Стоп»/«Играть» и чат) и полный вид со всеми настройками, как раньше. Переключатель «Простой»/«Полный» вверху окна; после обновления остаётся полный вид. На телефоне и в узком окне ничего не наезжает друг на друга.",
+   "Бот бьёт и тех, кто сидит в /spec или /pause, пока его ти стоит на карте (кроме AFK-комнаты). Исправлено: игрок, вернувшийся из наблюдателей, больше не считается AFK, как и тот, кто держит клавишу и при этом двигается (бежит, качается на крюке); списки вар, тим, игнор и кланы совпадают только с ником целиком, с «(1)» или без: запись «pro» больше не защищает «pro123»; клипы cross-fail во вкладке «Записи» больше не копятся, старые удаляются, как остальные автоматические.",
+   "Исправлено: settings.json в «Собрать отчёт об ошибке» теперь без паролей, ключей и токенов; второй бот, упавший в первые секунды, до начала игры, снова поднимается; окно перезапускается после обновления, которому это нужно; снимок игры, не прошедший проверку, больше не оставляет после себя ложных событий и данных."
+  ],
+  "en": [
+   "The WB on copies of Copy Love Box with the same hall (Copy Love Box IN and Swarfey's version, for example): the bot finds the hall by its tiles wherever it sits in the map and holds the WB there. Before, it played plain block on them.",
+   "A faster way to the WB: through the tube the bot swings straight into the passage instead of a long stop at the edge (the old, safe way on a slow PC). It does not start the swing while an enemy nearby hooks or shoots at it, but fights him first; if the same player freezes it 3 times on the way, the bot deals with him and goes on.",
+   "Away from the held WB, in fights and duels, the bot is more careful not to be launched into freeze (the arena's ceiling, say) with its jump spent; in duels it freezes the opponent more often.",
+   "The bot's window: a simple view for new players (a bigger map, one status line, three big buttons Fight, Hold WB and Duel, a Stop/Play button and the chat) and the full view with every setting, as before. The Simple/Full switch is at the top; after an update the full view stays. Nothing overlaps on a phone or in a narrow window.",
+   "The bot also fights players sitting in /spec or /pause while their tee stays on the map (not in the AFK room). Fixed: a player back from the spectators is no longer taken for AFK, nor is one who holds a key while moving (running, swinging on the hook); the war, team, ignore and clan lists match only the whole nick, with or without \"(1)\": \"pro\" on a list no longer covers \"pro123\"; cross-fail clips on the Clips tab no longer pile up, old ones are removed like the other automatic clips.",
+   "Fixed: the settings.json in \"Collect a bug report\" has no passwords, keys or tokens; the second bot comes back up when it crashed in its first seconds, before it began to play; the window relaunches after an update that needs it; a game snapshot that fails its check no longer leaves false events or data behind."
+  ]
+ },
+ {
+  "id": "2026.09.27c",
+  "ru": [
+   "Приказы в чате теперь умеют всё, что можно набрать в консоли или строке команд: убрать из друзей или варов, сбросить цель, «второй бот держи левый вб» (!d), эмоции, голосования, клип, «скажи gg» и остальное. Нельзя только сменить хозяина, выключить бота и поменять нейросеть: иначе занявший твой ник забрал бы бота себе.",
+   "Нейросеть видит, кого бот сейчас бьёт и кто у него в друзьях и варах, поэтому понимает «перестань бить kkv» и «убери Chioma из друзей». Если бесплатная LLM7 упёрлась в лимит, фраза уходит второй бесплатной, ch.at.",
+   "В «Настройки» → «Какая нейросеть» можно выбрать любую: LLM7 и ch.at без ключа; Groq, Cerebras, Gemini, OpenRouter, Mistral, GitHub Models, SambaNova, NVIDIA с бесплатным ключом; OpenAI, Anthropic; Ollama на своём ПК или свой адрес. Ключ хранится только в settings.json и в лог не попадает."
+  ],
+  "en": [
+   "Chat orders can now do anything you can type at the console or in the command bar: take a player off the friends or war list, clear the target, \"second bot hold the left WB\" (!d), emotes, votes, a clip, \"say gg\" and the rest. Not changing the owner, quitting the bot or changing the model: whoever took your nick would get the bot.",
+   "The model sees whom the bot is fighting and who is on its friend and war lists, so it gets \"stop hitting kkv\" and \"take Chioma off the friends\". When the free LLM7 is at its limit, the line goes to a second free one, ch.at.",
+   "Settings → Which model picks any: LLM7 and ch.at without a key; Groq, Cerebras, Gemini, OpenRouter, Mistral, GitHub Models, SambaNova, NVIDIA with a free key; OpenAI, Anthropic; Ollama on your PC or an address of your own. The key stays in settings.json and never reaches the log."
+  ]
+ },
+ {
+  "id": "2026.09.27b",
+  "ru": [
+   "Во вкладке «Настройки» появился блок «Приказы в чате»: поле для ника хозяина и галочка «Нейросеть для непонятных фраз». Раньше это было только командами !owner и !llm on/off."
+  ],
+  "en": [
+   "The Settings tab has an \"Orders in the chat\" card: a field for the owner's nick and a switch for the language model that reads the phrases the bot does not. Before, only !owner and !llm on/off did that."
+  ]
+ },
+ {
+  "id": "2026.09.27a",
+  "ru": [
+   "Приказы хозяина в чате: в консоли или окне бота напиши !owner ТвойНик, и бот будет слушаться тебя в игре. «бот иди ко мне», «бот за мной», «бот стой», «бот дерись», «бот вб слева», «бот убей Ник», «бот убейся», «бот дуэль» или то же шёпотом. Остальных игроков бот не слушает. Но ник не пароль: если кто-то займёт твой ник, пока тебя нет на сервере, бот будет слушаться и его. В чат он ничего не пишет: над ним появится «!», если понял, и «?», если нет.",
+   "Обычные фразы бот понимает сам. Непонятную фразу он отдаёт бесплатной нейросети (LLM7, без ключа) вместе с никами игроков на сервере, и она выбирает одну из тех же команд. Фраза с «не» («не стой») тоже уходит ей, чтобы бот не понял наоборот. Свою модель можно указать в settings.json (\"llm\": url, key, model), а \"llm\": \"off\" выключает нейросеть."
+  ],
+  "en": [
+   "Orders from the owner in the chat: type !owner YourNick in the console or the bot's window and the bot takes your orders in the game: \"bot come here\", \"bot follow me\", \"bot stop\", \"bot fight\", \"bot wb left\", \"bot kill Nick\", \"bot kill yourself\", \"bot duel\", or the same whispered. Nobody else is heard, but a nick is no password: whoever takes yours while you are off the server is obeyed too. It writes nothing in the chat: a \"!\" over it when it understood, a \"?\" when not.",
+   "The usual phrases it reads by itself; one it does not understand goes, with the nicks on the server, to a free language model (LLM7, no key), which picks one of the same commands. A phrase with a \"don't\" goes to it too, so the bot does not read it the wrong way round. Your own model can be set in settings.json (\"llm\": url, key, model); \"llm\": \"off\" turns the model off."
+  ]
+ },
+ {
+  "id": "2026.09.26p",
+  "ru": [
+   "Стрим (…/stream): чужие ники теперь по умолчанию заменены номерами (#12), и в строках сервера тоже, а причины голосований вырезаны: в них может быть что угодно, за что банит Twitch. …/stream?nicks=on покажет ники, ?nicks=off уберёт и номера. Ник самого бота остаётся.",
+   "Если бот не прошёл трубу к ВБ, он сам сохраняет клип cross-fail во вкладку «Записи», чтобы было видно, что пошло не так."
+  ],
+  "en": [
+   "Stream (…/stream): other players' nicks are now numbers by default (#12), in the server's lines too, and vote reasons are cut: they can hold anything Twitch bans for. …/stream?nicks=on shows the nicks, ?nicks=off hides the numbers too. The bot's own nick stays.",
+   "When the bot fails to get through the tube to the WB it saves a cross-fail clip to the Clips tab, so what went wrong can be seen."
+  ]
+ },
+ {
+  "id": "2026.09.26o",
+  "ru": [
+   "Новый тур по окну, как на сайтах: окно затемняется, нужная кнопка подсвечена, рядом пояснение, что она делает. 14 шагов, открывается снова кнопкой «?».",
+   "Подсказки при наведении теперь свои, в стиле окна, вместо серых системных подсказок Windows. И в окне бота, и в заголовке приложения.",
+   "Для стрима есть адрес …/stream (показан на вкладке «Записи»): экран игры бота на всё окно без кнопок, счёт дуэли крупно сверху и только строки сервера из чата. В OBS добавь его источником «Браузер». Адрес …/overlay с одним счётом тоже остался."
+  ],
+  "en": [
+   "A new tour of the window, as on websites: the window dims, the button in question lights up, and next to it is what it does. 14 steps; the \"?\" button opens it again.",
+   "The hover hints are now the window's own, in its style, instead of Windows' grey system tooltips, in the bot's window and in the app's title bar.",
+   "For a stream there is …/stream (shown on the Clips tab): the bot's game screen filling the window with no buttons, the duel's score big on top and only the server's lines from the chat. Add it in OBS as a \"Browser\" source. …/overlay with the score alone is still there."
+  ]
+ },
+ {
+  "id": "2026.09.26n",
+  "ru": [
+   "Дуэли на F-DDrace: автоответ «/duel {name}» на строку сервера «'Ник' has challenged you...» теперь подставляет ник того, кто вызвал. Раньше уходило пустое «/duel », и сервер отвечал «Invalid arguments». Ник с пробелом берётся в кавычки, а если в строке нет ника, бот ничего не отправляет. После такого ответа бот знает, что это его дуэль и с кем.",
+   "Друзья (!friend) на ВБ: если друг стоит на месте, где бот ждёт, бот не лезет к нему, а встаёт на другое место этой стороны (идея игрока).",
+   "У проекта появилась лицензия GPL-3.0. Бота можно запускать, изучать и переделывать, но кто выкладывает свою версию, обязан указать этот проект как исходный и открыть свой код."
+  ],
+  "en": [
+   "Duels on F-DDrace: an auto answer \"/duel {name}\" to the server's \"'Nick' has challenged you...\" now fills in the challenger's nick. It used to go out as a bare \"/duel \" and the server said \"Invalid arguments\". A nick with a space is quoted, and a line that names nobody gets no answer. After such an answer the bot knows it is in a duel, and with whom.",
+   "Friends (!friend) on the WB: when a friend stands on the spot the bot waits on, the bot does not crowd him but takes the side's other spot (a player's idea).",
+   "The project now has a license, GPL-3.0: you may run, study and change the bot, but whoever publishes a version of it must name this project as the original and publish their source."
+  ]
+ },
+ {
+  "id": "2026.09.26m",
+  "ru": [
+   "Бот больше не проскакивает с разбега во фриз туннеля на нижней полке правого ВБ: тормозит заранее, с учётом скорости и пинга. На сервере разработчика за полчаса так было 5 раз. В симуляторе при таком пинге бот на ВБ блокирует больше (62 против 47) и реже замерзает сам (27 против 37)."
+  ],
+  "en": [
+   "The bot no longer runs on into the tunnel's freeze on the right WB's lower shelf: it brakes in time for its speed and ping. On the owner's server it did that five times in half an hour. In the simulator at his ping the bot on the WB blocks more (62 against 47) and freezes itself less (27 against 37)."
+  ]
+ },
+ {
+  "id": "2026.09.26l",
+  "ru": [
+   "Два бота на одном ВБ: второй встаёт на второе место, слева теперь наверху у внешнего фриза (82,79), а не рядом с первым внизу. Один держит низ, другой верх, как и справа. В симуляторе пара слева так блокирует больше (95 против 88 на обычном потоке, 68 против 56, когда залетают трое разом). Один бот слева по-прежнему ждёт внизу. Вдвоём на одном ВБ боты в симуляторе блокируют на обычном потоке 86% залётов против 65% у одного, а когда залетают трое разом, 81% против 49%.",
+   "Если кто-то тянет хуком напарника, бот идёт на него (если только его самого в этот момент не тянут). Так гас по очереди утащил в потолочный фриз обоих ботов. В симуляторе, когда залетают трое разом, пара так блокирует 80 против 67 и замерзает реже (36 против 55); на обычном потоке примерно так же, как без этого."
+  ],
+  "en": [
+   "Two bots on one WB: the second takes the second spot, which on the left is now up top by the outer freeze (82,79) rather than beside the first below. One holds the lower level, the other the upper, as on the right. In the simulator the pair on the left blocks more that way (95 against 88 with the usual flow, 68 against 56 when three drop in at once). A lone bot on the left still waits below. Two bots on one WB block 86% of the arrivals in the simulator with the usual flow against 65% for one, and 81% against 49% when three drop in at once.",
+   "When somebody ropes the other bot, the bot goes for him (unless it is being roped itself at that moment). That is how гас pulled both bots into the ceiling freeze one after the other. In the simulator, with three dropping in at once, the pair blocks 80 against 67 that way and is frozen less (36 against 55); with the usual flow about as without it."
+  ]
+ },
+ {
+  "id": "2026.09.26k",
+  "ru": [
+   "ВБ справа: пустой ВБ бот теперь ждёт наверху, у правого (внешнего) фриза, на (152,79), и закидывает залёты туда, а не сидит внизу (совет игрока). Так стоят и держатели справа в демке владельца. В симуляторе, когда трое залетают разом, он запечатывает их до разморозки вдвое чаще (34 против 16); на обычном потоке примерно так же, как внизу. Слева место прежнее, внизу на (94,84): там верх оказался хуже. После драки на нижней полке бот не лезет наверх (этот подъём над фризом опасен), а держит нижнее место."
+  ],
+  "en": [
+   "WB on the right: with the WB empty the bot now waits up top by the right (outer) freeze, on (152,79), and throws arrivals into it instead of sitting down below (a player's advice). The right side's holders in the owner's demo stand there too. In the simulator, when three drop in at once, it seals them before they thaw twice as often (34 against 16); with the usual flow about as it did down below. On the left the spot stays down below on (94,84): up top was worse there. After a fight on the lower shelf the bot does not climb up (that climb over the freeze is dangerous) but holds the lower spot."
+  ]
+ },
+ {
+  "id": "2026.09.26j",
+  "ru": [
+   "Сильный режим, для мощного ПК (идея игрока). На ВБ бот считает в 3 раза больше вариантов и даёт себе до 30 мс на решение. В симуляторе он запечатывает залёты до разморозки на 30% чаще, а когда залетают трое разом, вдвое чаще. Процессор загружен примерно вдвое сильнее. Включается галочкой в окне (шестерёнка, «Запуск»), на вкладке «Игра» или командой !strong on. Сам не включается и не работает вместе с режимом для слабого ПК."
+  ],
+  "en": [
+   "Strong mode, for a strong PC (a player's idea). On the WB the bot searches three times as many candidates and gives itself up to 30 ms a decision. In the simulator it seals 30% more of the players dropping in before they thaw, and twice as many when three drop in at once. It loads the CPU about twice as much. Turn it on with the switch in the window (the gear, Launch), on the Game tab or with !strong on. It never turns on by itself and does not run together with the mode for a weak PC."
+  ]
+ },
+ {
+  "id": "2026.09.26i",
+  "ru": [
+   "ВБ: бот ждёт на новом месте, (94,84) слева и (140,84) справа, у конца нижней полки. Там стоят сильнейшие держатели в демке владельца. В симуляторе с этого места бот запечатывает больше залётов до разморозки, а игрок из кармана у центральной колонны не достаёт его хуком.",
+   "Кто хукнул или ударил бота, стоя за пределами ВБ у края фриза, остаётся целью ещё 3 секунды, пока он на расстоянии хука. Раньше бот забывал его, как только тот отпускал хук, и тот контрил его снова и снова."
+  ],
+  "en": [
+   "WB: the bot waits in a new place, (94,84) on the left and (140,84) on the right, at the end of the lower shelf, where the strongest holders stand in the owner's demo. In the simulator it seals more arrivals before they thaw from there, and a player in the centre column's pocket cannot rope it.",
+   "Whoever ropes or hits the bot from outside the WB, at the edge of a freeze, stays its target for 3 more seconds while within a rope's length. Before, the bot forgot him the moment he let go, and he countered it again and again."
+  ]
+ },
+ {
+  "id": "2026.09.26h",
+  "ru": [
+   "ВБ включается только на той версии Copy Love Box, под которую он сделан (размер карты и точки зацепа в трубе). На другой версии с тем же именем (например, на Swarfey) бот играет обычный блок, а не гибнет в трубе раз за разом.",
+   "Если по пути на ВБ бот погибает 4 раза подряд, он оставляет ВБ на 5 минут (потом на 10, 20, 30) и играет там, где стоит. Команда !wb left/right/auto отменяет паузу сразу."
+  ],
+  "en": [
+   "The WB is held only on the version of Copy Love Box it was made for (the map's size and the tube's rope anchors). On another version with the same name (Swarfey's, say) the bot plays plain block instead of dying in the tube again and again.",
+   "If the bot dies four times in a row on the way to the WB, it leaves the WB alone for 5 minutes (then 10, 20, 30) and plays where it is. !wb left/right/auto ends the pause at once."
+  ]
+ },
+ {
+  "id": "2026.09.26g",
+  "ru": [
+   "Счёт дуэли для стрима: в OBS добавь источник «Браузер» с адресом, который показан на вкладке «Записи» (…/overlay). Крупно показывает текущую дуэль (или последнюю), фон прозрачный; с ?bg=1 на тёмной подложке."
+  ],
+  "en": [
+   "The duel's score for a stream: in OBS add a \"Browser\" source with the address shown on the Clips tab (…/overlay). It shows the duel under way (or the last one) in big letters on a transparent background; ?bg=1 adds a dark backing."
+  ]
+ },
+ {
+  "id": "2026.09.26f",
+  "ru": [
+   "Дуэль (для вызова «победи бота»): закрыты способы обмануть бота не игрой. Соперник на /pause, замерший на месте или с ником, где есть ник друга, всё равно противник. Ник вида «/pause x» больше не превращает автоответ в команду самому боту. Дуэль распознаётся и когда на сервере всего пара игроков. После блока бот больше не делает себе /kill через 4 секунды.",
+   "Друг считается противником на арене, только если приглашение называет именно его («X challenged you»)."
+  ],
+  "en": [
+   "The duel (for the \"beat the bot\" challenge): the ways to beat the bot by something other than play are closed. An opponent on /pause, standing still, or with a friend's nick inside his own is still the opponent. A nick like \"/pause x\" no longer turns an automatic reply into a command run on the bot. The duel is recognised with only a couple of players on the server. After a block the bot no longer /kills itself four seconds later.",
+   "A friend is the arena opponent only when the invitation names him (\"X challenged you\")."
+  ]
+ },
+ {
+  "id": "2026.09.26e",
+  "ru": [
+   "Бот не принимал вызов на дуэль от игрока с «lost» или «won» в нике (например kkvlost): слово внутри ника читалось как «проиграл». Теперь принимает.",
+   "Если вызов принимает твой автоответ (/accept на строку сервера или шёпот), арена тоже считается дуэлью: без ВБ и походов, со счётом. Публичное «кто на дуэль?» режим дуэли не включает."
+  ],
+  "en": [
+   "The bot did not accept a duel from a player with \"lost\" or \"won\" in the nick (kkvlost, say): the word inside the nick read as a result. Now it does.",
+   "When your automatic reply accepts a duel (/accept to a server line or a whisper), the arena counts as a duel too: no WB, no walks, with the score. A public \"who wants a duel?\" does not start duel mode."
+  ]
+ },
+ {
+  "id": "2026.09.26d",
+  "ru": [
+   "Ник, который лишь часть ника друга («e» при друге «fe») или второго бота («Tee» при «AI-Tee2»), больше не делает игрока другом: раньше бот таких не трогал. Второго бота бот теперь узнаёт по номеру игрока на сервере: тёзка не напарник, а напарник под «(1)ником» после переподключения всё ещё свой.",
+   "Второй бот теперь видит изменения списков вар, тима и игнор, сделанные в окне или командами, а не только те, что были при запуске.",
+   "settings.json, сохранённый в Блокноте, больше не сбрасывает настройки; испорченный файл сохраняется рядом как settings.json.bad-…, а не затирается.",
+   "Кнопка «проверить обновление» пишет, если GitHub недоступен, а не «обновлений нет».",
+   "Бот думает чуть быстрее (те же решения): заметно на слабом или загруженном ПК."
+  ],
+  "en": [
+   "A nick that is only part of a friend's (\"e\" with the friend \"fe\") or of the second bot's (\"Tee\" with \"AI-Tee2\") no longer makes a player a friend; before, the bot left such players alone. The second bot is now known by its player number on the server: a namesake is not the partner, and the partner renamed \"(1)nick\" after a reconnect is still on the team.",
+   "The second bot now follows changes to the war, team and ignore lists made in the window or by commands, not only the lists it started with.",
+   "A settings.json saved in Notepad no longer resets the settings; a damaged file is kept beside as settings.json.bad-… instead of being written over.",
+   "The \"check for updates\" button says so when GitHub cannot be reached, instead of \"no updates\".",
+   "The bot thinks a little faster (the same decisions): noticeable on a weak or busy PC."
+  ]
+ },
+ {
+  "id": "2026.09.26c",
+  "ru": [
+   "Дуэль на арене (принятый вызов) считает счёт: сколько раз бот заморозил соперника и сколько раз соперник его. Счёт виден на вкладке «Игра», пока дуэль идёт.",
+   "На вкладке «Записи» список сыгранных дуэлей (второго бота тоже): соперник, счёт, длительность и общий итог. Удобно для открытого вызова «победи бота»."
+  ],
+  "en": [
+   "A duel in the arena (an accepted invitation) keeps score: how many times the bot froze the opponent and how many times the opponent froze it. The Game tab shows the score while the duel lasts.",
+   "The Clips tab lists the duels played (the second bot's too): opponent, score, length and the overall total. Handy for the open \"beat the bot\" challenge."
+  ]
+ },
+ {
+  "id": "2026.09.26b",
+  "ru": [
+   "Бот кидает замороженных во фриз в любой драке, а не только на ВБ (в игре «все против всех» +38 тиков заморозки за игру в нашу пользу).",
+   "В логе видно, кого бот заморозил и кто заморозил его; на вкладке «Игра» счётчики «Заморозил» и «Заморозили».",
+   "Второй бот больше не записывается в друзья навсегда: старые такие записи почищены.",
+   "Панель «Сейчас» в настройках на русском."
+  ],
+  "en": [
+   "The bot throws frozen players into the freeze in any fight, not only on the WB (+38 freeze-ticks a game in our favour in a free-for-all).",
+   "The log shows whom the bot froze and who froze it; the Game tab counts \"Froze\" and \"Frozen by them\".",
+   "The second bot is no longer written to the friend list for good; old entries like that are cleaned up.",
+   "The Now card in the settings speaks the page's language."
+  ]
+ },
+ {
+  "id": "2026.09.26",
+  "ru": [
+   "ВБ: бот кидает замороженных во фриз, пока они не оттаяли (стена, потолок), и реже сам улетает в потолок от удара снизу. На стенде: запечатанных до разморозки больше на 0.8-1.7 за раунд, своих случайных фризов на треть меньше.",
+   "Тима (друзья): друга во фризе в пределах 10 тайлов бот вытягивает хуком и выбивает молотом, потом дерётся дальше; первым бьёт того, кто лезет к другу. Через всю карту и через фриз не ходит.",
+   "Режим ВБ: на спавне бот больше не дерётся с кем попало, отвечает только тем, кто бьёт его самого, и идёт на ВБ.",
+   "Второй бот думает в своём потоке: вдвоём они больше не ждут друг друга.",
+   "Слабый ПК: бот больше не отстаёт от сервера на секунды (тот самый пинг 1000 и бот стоит). Если всё равно тормозит: галочка «Режим для слабого ПК» на вкладке «Игра» (в окне ещё шестерёнка → «Запуск»).",
+   "Настройки поиска подписаны, кнопка «Проверить обновления» снова работает."
+  ],
+  "en": [
+   "WB: the bot throws frozen arrivals into the freeze (the wall, the ceiling) before they thaw, and is sent up into the ceiling by a hit from below less often. On the bench: 0.8-1.7 more sealed before the thaw per round, a third fewer freezes of its own.",
+   "Teammates (friends): a friend lying in the freeze within 10 tiles is pulled out with the rope and hammered free, then the fight goes on; whoever goes for a friend is hit first. Never across the map or through freeze.",
+   "WB mode: at the spawn the bot no longer fights everybody; it answers only those who hit it and walks to the WB.",
+   "The second bot thinks on its own thread: the two no longer wait for each other.",
+   "A weak PC: the bot no longer falls seconds behind the server (the ping 1000 with the bot standing still). If it still lags: the \"Mode for a weak PC\" tick box on the Game tab (in the window, also the gear → \"Launch\").",
+   "The search settings have explanations; the Check for updates button works again."
+  ]
+ }
+]

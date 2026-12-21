@@ -198,9 +198,47 @@ void CArgonAiNodeBridge::Shutdown()
 bool CArgonAiNodeBridge::StartProcess(uint16_t ListenPort)
 {
 #ifdef CONF_FAMILY_WINDOWS
-	static const wchar_t s_aBridgeScript[] = L"C:\\Users\\stass\\mybots\\ddnet-ai\\src\\bot\\ipcBridge.ts";
-	DWORD Attrib = GetFileAttributesW(s_aBridgeScript);
-	if(Attrib == INVALID_FILE_ATTRIBUTES)
+	wchar_t aExePath[MAX_PATH] = {};
+	wchar_t aExeDir[MAX_PATH] = {};
+	DWORD ExeLen = GetModuleFileNameW(nullptr, aExePath, MAX_PATH);
+	if(ExeLen > 0 && ExeLen < MAX_PATH)
+	{
+		wcsncpy_s(aExeDir, aExePath, _TRUNCATE);
+		wchar_t *pSlash = wcsrchr(aExeDir, L'\\');
+		if(pSlash)
+			*pSlash = L'\0';
+	}
+
+	wchar_t aCand0[MAX_PATH] = {};
+	wchar_t aCand1[MAX_PATH] = {};
+	wchar_t aCand2[MAX_PATH] = {};
+	wchar_t aScript0[MAX_PATH] = {};
+	wchar_t aScript1[MAX_PATH] = {};
+	wchar_t aScript2[MAX_PATH] = {};
+	if(aExeDir[0])
+	{
+		_snwprintf_s(aCand0, _TRUNCATE, L"%s\\ddnet-ai", aExeDir);
+		_snwprintf_s(aScript0, _TRUNCATE, L"%s\\src\\bot\\ipcBridge.ts", aCand0);
+		_snwprintf_s(aCand1, _TRUNCATE, L"%s\\..\\ddnet-ai", aExeDir);
+		_snwprintf_s(aScript1, _TRUNCATE, L"%s\\src\\bot\\ipcBridge.ts", aCand1);
+	}
+	wcsncpy_s(aCand2, L"C:\\Users\\stass\\mybots\\ddnet-ai", _TRUNCATE);
+	wcsncpy_s(aScript2, L"C:\\Users\\stass\\mybots\\ddnet-ai\\src\\bot\\ipcBridge.ts", _TRUNCATE);
+
+	const wchar_t *pWorkDir = nullptr;
+	const wchar_t *pBridgeScript = nullptr;
+	const wchar_t *apDirs[] = { aCand0, aCand1, aCand2 };
+	const wchar_t *apScripts[] = { aScript0, aScript1, aScript2 };
+	for(int i = 0; i < 3; i++)
+	{
+		if(apScripts[i][0] && GetFileAttributesW(apScripts[i]) != INVALID_FILE_ATTRIBUTES)
+		{
+			pWorkDir = apDirs[i];
+			pBridgeScript = apScripts[i];
+			break;
+		}
+	}
+	if(!pBridgeScript || !pWorkDir)
 		return false;
 
 	wchar_t aNodePath[MAX_PATH] = {};
@@ -238,7 +276,7 @@ bool CArgonAiNodeBridge::StartProcess(uint16_t ListenPort)
 		_TRUNCATE,
 		L"\"%s\" \"%s\" --port %u",
 		aNodePath,
-		s_aBridgeScript,
+		pBridgeScript,
 		(unsigned)ListenPort);
 
 	STARTUPINFOW Si = {};
@@ -255,7 +293,7 @@ bool CArgonAiNodeBridge::StartProcess(uint16_t ListenPort)
 		FALSE,
 		CREATE_NO_WINDOW,
 		nullptr,
-		L"C:\\Users\\stass\\mybots\\ddnet-ai",
+		pWorkDir,
 		&Si,
 		&Pi);
 

@@ -60,6 +60,19 @@ void CMenus::SetArgonSettingsTab(int Tab)
 	g_Config.m_ClArgonSettingsTab = std::clamp(Tab, 0, 5);
 }
 
+static bool IsArgonRussianUi()
+{
+	return g_Config.m_ClLanguagefile[0] != '\0' &&
+	       (str_find_nocase(g_Config.m_ClLanguagefile, "russian") != nullptr ||
+		       str_find_nocase(g_Config.m_ClLanguagefile, "ukrainian") != nullptr ||
+		       str_find_nocase(g_Config.m_ClLanguagefile, "belarusian") != nullptr);
+}
+
+static const char *ArgonPickLang(const char *pRu, const char *pEn)
+{
+	return (!IsArgonRussianUi() && pEn && pEn[0] != '\0') ? pEn : pRu;
+}
+
 void CMenus::DoArgonCardRowToggle(
 	CUIRect *pCard,
 	int *pConfigVal,
@@ -81,7 +94,7 @@ void CMenus::DoArgonCardRowToggle(
 	Ui()->DoLabel(&TitleRect, pTitle, 11.5f, TEXTALIGN_ML);
 
 	TextRender()->TextColor(0.60f, 0.62f, 0.66f, 1.0f);
-	Ui()->DoLabel(&SubtitleRect, pSubtitle, 9.0f, TEXTALIGN_ML);
+	Ui()->DoLabel(&SubtitleRect, ArgonPickLang(pSubtitle, pTooltip), 9.0f, TEXTALIGN_ML);
 	TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 
 	if(DoButton_CheckBox(pConfigVal, "", *pConfigVal, &ControlRect))
@@ -115,7 +128,7 @@ void CMenus::DoArgonCardRowSlider(
 	Ui()->DoLabel(&TitleRect, pTitle, 11.5f, TEXTALIGN_ML);
 
 	TextRender()->TextColor(0.60f, 0.62f, 0.66f, 1.0f);
-	Ui()->DoLabel(&SubtitleRect, pSubtitle, 9.0f, TEXTALIGN_ML);
+	Ui()->DoLabel(&SubtitleRect, ArgonPickLang(pSubtitle, pTooltip), 9.0f, TEXTALIGN_ML);
 	TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 
 	char aValStr[32];
@@ -146,7 +159,7 @@ void CMenus::DoArgonCardRowEdit(
 	Ui()->DoLabel(&TitleRect, pTitle, 11.5f, TEXTALIGN_ML);
 
 	TextRender()->TextColor(0.60f, 0.62f, 0.66f, 1.0f);
-	Ui()->DoLabel(&SubtitleRect, pSubtitle, 9.0f, TEXTALIGN_ML);
+	Ui()->DoLabel(&SubtitleRect, ArgonPickLang(pSubtitle, pTooltip), 9.0f, TEXTALIGN_ML);
 	TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 
 	static std::map<void *, CLineInput> s_Inputs;
@@ -180,7 +193,7 @@ void CMenus::DoArgonCardRowKey(
 	Ui()->DoLabel(&TitleRect, pTitle, 11.5f, TEXTALIGN_ML);
 
 	TextRender()->TextColor(0.60f, 0.62f, 0.66f, 1.0f);
-	Ui()->DoLabel(&SubtitleRect, pSubtitle, 9.0f, TEXTALIGN_ML);
+	Ui()->DoLabel(&SubtitleRect, ArgonPickLang(pSubtitle, pTooltip), 9.0f, TEXTALIGN_ML);
 	TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 
 	CBindSlot CurrentSlot = EMPTY_BIND_SLOT;
@@ -240,7 +253,7 @@ void CMenus::DoArgonCardRowButton(
 	Ui()->DoLabel(&TitleRect, pTitle, 11.5f, TEXTALIGN_ML);
 
 	TextRender()->TextColor(0.60f, 0.62f, 0.66f, 1.0f);
-	Ui()->DoLabel(&SubtitleRect, pSubtitle, 9.0f, TEXTALIGN_ML);
+	Ui()->DoLabel(&SubtitleRect, ArgonPickLang(pSubtitle, pTooltip), 9.0f, TEXTALIGN_ML);
 	TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 
 	if(DoButton_Menu(pBtn, pBtnLabel, 0, &ControlRect))
@@ -311,7 +324,7 @@ void CMenus::DoArgonCardRowColorPicker(
 	Ui()->DoLabel(&TitleRect, pTitle, 11.5f, TEXTALIGN_ML);
 
 	TextRender()->TextColor(0.60f, 0.62f, 0.66f, 1.0f);
-	Ui()->DoLabel(&SubtitleRect, pSubtitle, 9.0f, TEXTALIGN_ML);
+	Ui()->DoLabel(&SubtitleRect, ArgonPickLang(pSubtitle, pTooltip), 9.0f, TEXTALIGN_ML);
 	TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 
 	DoButton_ColorPicker(&ControlRect, pConfigVal, false, DefaultColor, true);
@@ -343,7 +356,7 @@ void CMenus::DoArgonCardRowRadio3(
 	Ui()->DoLabel(&TitleRect, pTitle, 11.5f, TEXTALIGN_ML);
 
 	TextRender()->TextColor(0.60f, 0.62f, 0.66f, 1.0f);
-	Ui()->DoLabel(&SubtitleRect, pSubtitle, 9.0f, TEXTALIGN_ML);
+	Ui()->DoLabel(&SubtitleRect, ArgonPickLang(pSubtitle, pTooltip), 9.0f, TEXTALIGN_ML);
 	TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 
 	CUIRect Btn1, Btn2, Btn3;
@@ -842,7 +855,7 @@ void CMenus::RenderSettingsArgonCombat(CUIRect MainView)
 				g_Config.m_ClArgonAiExperimental = 0;
 			if(DoButton_Menu(&s_Experimental, "Experimental", g_Config.m_ClArgonAiExperimental, &Experimental, BUTTONFLAG_LEFT, nullptr, IGraphics::CORNER_R))
 				g_Config.m_ClArgonAiExperimental = 1;
-			GameClient()->m_Tooltips.DoToolTip(&s_Experimental, &Row, "Stable — обычный DDNet-AI. Experimental — дополнительный расчёт боя у фриза. Версия общая для основы и дамми.");
+			GameClient()->m_Tooltips.DoToolTip(&s_Experimental, &Row, ArgonPickLang("Stable — обычный DDNet-AI. Experimental — дополнительный расчёт боя у фриза. Версия общая для основы и дамми.", "Stable — standard DDNet-AI. Experimental — extra combat search near freeze. Shared by main and dummy."));
 		}
 		DoArgonCardRowToggle(&Card, &g_Config.m_ClArgonAiFinishBlock, "Finish Block Target", "Дожимает заблокированную цель до полного фриза, не переключаясь на других игроков (кроме защиты от чужого хука).", "Stays committed to finishing the current target into freeze instead of switching mid-block (still defends against third-party hooks).");
 		DoArgonCardRowSlider(&Card, &g_Config.m_ClArgonAiMode, 0, 4, "DDNet-AI Mode", "0=Bodyguard, 1=Вся карта, 2=Левое ВБ, 3=Правое ВБ, 4=Авто ВБ (также !wb left/right/auto, !roam, !guard).", "", "0=Bodyguard, 1=Full Map Fight, 2=Left WB, 3=Right WB, 4=Auto WB.");
@@ -1551,7 +1564,7 @@ void CMenus::RenderSettingsArgonTAS(CUIRect MainView)
 		TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 		Ui()->DoLabel(&TitleRect, "Select record...", 11.5f, TEXTALIGN_ML);
 		TextRender()->TextColor(0.60f, 0.62f, 0.66f, 1.0f);
-		Ui()->DoLabel(&SubtitleRect, "Выбор записи из списка.", 9.0f, TEXTALIGN_ML);
+		Ui()->DoLabel(&SubtitleRect, ArgonPickLang("Выбор записи из списка.", "Select a recording from the list."), 9.0f, TEXTALIGN_ML);
 		TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 
 		CUIRect PrevBtn, NameBtn, NextBtn;
